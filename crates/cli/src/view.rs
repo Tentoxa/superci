@@ -137,16 +137,21 @@ impl PlaneView {
         let mut c: Vec<String> = self.aws.then(|| "aws".to_string()).into_iter().chain(self.own_containers().then_some(own)).chain(self.launchers().into_iter().map(|a| a.cloud)).collect();
         // (A further AWS account by its word; its on-demand machines come with the order, as AWS's first's.)
         c.extend(self.status.as_ref().and_then(|s| s["aws_further"].as_array().cloned()).unwrap_or_default().iter().filter(|a| a["connected"] == true).filter_map(|a| a["name"].as_str().map(str::to_string)));
+        // (Azure's subscription, once connected.)
+        if self.azure_connected() { c.push("azure".into()) }
         c.dedup();
         c
     }
-    /// The places jobs go, in order: as set, then any connected since. AWS is two places: its spot machines (`aws`)
-    /// and its on-demand ones (right after, unless the order has them elsewhere).
+    /// Whether an Azure subscription is connected for jobs.
+    pub fn azure_connected(&self) -> bool { self.status.as_ref().is_some_and(|s| s["azure"]["connected"] == true) }
+    /// The places jobs go, in order: as set, then any connected since. AWS and Azure are two places each: their spot
+    /// machines (`aws`, `azure`) and their on-demand ones (right after, unless the order has them elsewhere).
     pub fn order(&self) -> Vec<superci_core::plane::Pool> {
-        use superci_core::plane::{Pool, AWS_ON_DEMAND};
+        use superci_core::plane::{Pool, AWS_ON_DEMAND, AZURE_ON_DEMAND};
         let routing = self.routing();
         let mut places = self.clouds();
         if let Some(at) = places.iter().position(|c| c == "aws") { places.insert(at + 1, AWS_ON_DEMAND.to_string()) }
+        if let Some(at) = places.iter().position(|c| c == "azure") { places.insert(at + 1, AZURE_ON_DEMAND.to_string()) }
         let records = self.records();
         let further: Vec<String> = places.iter().filter(|c| records.provider_of(c) == "aws" && *c != "aws" && *c != AWS_ON_DEMAND).cloned().collect();
         for word in further { let at = places.iter().position(|c| *c == word).map_or(places.len(), |at| at + 1); places.insert(at, format!("{word}-on-demand")) }
@@ -163,15 +168,21 @@ impl PlaneView {
         }
         order
     }
-    /// The regions a place of AWS's starts its machines in, in order: its own, of those the control plane is set up
-    /// in; else all of those.
+    /// The regions a place of AWS's or Azure's starts its machines in, in order: its own, of those the control plane
+    /// is set up in; else all of those.
     pub fn pool_regions(&self, pool: &superci_core::plane::Pool) -> Vec<String> {
-        // (A further account's, as its connection has them.)
+        // (A further account's, as its connection has them; Azure's, as its connection has them.)
         let account = self.records().account_of(&pool.cloud).to_string();
         let further = self.status.as_ref().and_then(|s| s["aws_further"].as_array().cloned()).unwrap_or_default().into_iter().find(|a| a["name"] == account.as_str()).map(|a| a["regions"].as_array().cloned().unwrap_or_default().iter().filter_map(|r| r.as_str().map(str::to_string)).collect::<Vec<String>>());
-        let all = further.unwrap_or_else(|| self.aws_regions());
+        let all = if account == "azure" { self.azure_regions() } else { further.unwrap_or_else(|| self.aws_regions()) };
         let own: Vec<String> = pool.regions.iter().filter(|r| all.contains(r)).cloned().collect();
         if own.is_empty() { all } else { own }
+    }
+    /// The regions Azure machines go to, in order.
+    pub fn azure_regions(&self) -> Vec<String> {
+        let Some(a) = self.status.as_ref().map(|s| &s["azure"]) else { return vec![] };
+        let listed: Vec<String> = a["regions"].as_array().into_iter().flatten().filter_map(|r| r.as_str().map(str::to_string)).collect();
+        if listed.is_empty() { a["region"].as_str().map(|r| vec![r.to_string()]).unwrap_or_default() } else { listed }
     }
     /// The regions AWS machines go to, in order (older control planes: the connection's one).
     pub fn aws_regions(&self) -> Vec<String> {

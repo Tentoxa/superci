@@ -19,11 +19,12 @@ use superci_core::github::{self, app_manifest, manifest_target, Owner};
 use superci_core::plane::AUDIENCE;
 use superci_core::io::Response;
 use superci_core::settings::Conflict;
-use superci_core::plane::{Account, AwsBudget, Launcher, Pool, Records, Routing, RunnerRecord, AWS_ON_DEMAND, MODAL_FUNCTIONS, CLOUDFLARE_LOCATIONS as CF_LOCATIONS, MAX_CPU, MAX_JOB_MINUTES};
+use superci_core::plane::{Account, AwsBudget, Launcher, Pool, Records, Routing, RunnerRecord, AWS_ON_DEMAND, AZURE_ON_DEMAND, MODAL_FUNCTIONS, CLOUDFLARE_LOCATIONS as CF_LOCATIONS, MAX_CPU, MAX_JOB_MINUTES};
 use superci_core::spec::{Capacity, Spec};
 use superci_core::page::{document, esc, manifest_form, nearby_regions, region_name, region_said, region_short, REGIONS};
 
 use crate::aws;
+use crate::azure;
 use crate::aws_plane;
 use crate::cloudflare::{self, Cloudflare, oauth_port};
 use crate::logos::{icon, logo};
@@ -51,6 +52,10 @@ pub struct Dashboard {
     /// A sign-in given by name for this run (SUPERCI_CLOUDFLARE_TOKEN, SUPERCI_MODAL_TOKEN_ID): used, never kept.
     cf_given: bool,
     modal_given: bool,
+    /// Azure's sign-in (`azure::Session`), whether it was given by name for this run (never kept), and one on its way.
+    pub(crate) azure: Option<azure::Session>,
+    azure_given: bool,
+    azure_pending: Option<azure::Pending>,
     /// SuperCI's folder on this machine, where its sign-ins are kept (none: nothing is kept), what was last written
     /// there, the control plane in use as kept (for commands, before any cloud was asked), and whether writing failed.
     store: Option<Store>,
@@ -1198,8 +1203,9 @@ impl Dashboard {
         // (Cloudflare's and Modal's own variables are not read).
         let cf = std::env::var("SUPERCI_CLOUDFLARE_TOKEN").ok().filter(|t| !t.trim().is_empty()).map(|t| cloudflare::Session::from_token(&t));
         let modal = modal::Session::from_env();
+        let azure = azure::Session::from_env();
         Dashboard { key: random_token(24), base: format!("http://localhost:{}", oauth_port()), planes: vec![], selected: 0, looked_cf: false, looked_aws: false, looked_modal: false,
-            status_key: folder_key(), status_secret: format!("DEVICE_KEY_{}_{}", now_ms() / 1000 + 12 * 3600, superci_core::crypto::random_id(6).to_uppercase()), keyed: HashSet::new(), cf_given: cf.is_some(), modal_given: modal.is_some(), modal_others: vec![], modal_came: false, store: None, named: String::new(), about: Default::default(), picture_asked_ms: 0, picture_owner: String::new(), kept_as: String::new(), kept_plane: None, found: vec![], found_about: HashMap::new(), owners_written: HashMap::new(), hello_sent: HashSet::new(), keep_failed: false, aws_ended: false, cf_ended: false, modal_ended: false, aws_ended_in: vec![], modal_ended_in: vec![], unanswered: vec![], aws_came: false, adding: false, aws_others: vec![], task: None, commanding: false, preloaded: None, notice: None, cf, cf_pending: None, cf_accounts: vec![], aws: None, aws_pending: None, aws_asked_ms: 0, gitlab_shown: String::new(), job_shown: Default::default(), run_shown: Default::default(), list_shown: Default::default(), modal, modal_pending: None, return_to: String::new(), show_setup: false,
+            status_key: folder_key(), status_secret: format!("DEVICE_KEY_{}_{}", now_ms() / 1000 + 12 * 3600, superci_core::crypto::random_id(6).to_uppercase()), keyed: HashSet::new(), cf_given: cf.is_some(), modal_given: modal.is_some(), azure_given: azure.is_some(), azure: azure, azure_pending: None, modal_others: vec![], modal_came: false, store: None, named: String::new(), about: Default::default(), picture_asked_ms: 0, picture_owner: String::new(), kept_as: String::new(), kept_plane: None, found: vec![], found_about: HashMap::new(), owners_written: HashMap::new(), hello_sent: HashSet::new(), keep_failed: false, aws_ended: false, cf_ended: false, modal_ended: false, aws_ended_in: vec![], modal_ended_in: vec![], unanswered: vec![], aws_came: false, adding: false, aws_others: vec![], task: None, commanding: false, preloaded: None, notice: None, cf, cf_pending: None, cf_accounts: vec![], aws: None, aws_pending: None, aws_asked_ms: 0, gitlab_shown: String::new(), job_shown: Default::default(), run_shown: Default::default(), list_shown: Default::default(), modal, modal_pending: None, return_to: String::new(), show_setup: false,
             manifest_state: None, github_for: None, github_expected: None, deploying: Arc::new(Mutex::new(None)), deployed: Arc::new(Mutex::new(false)), deployed_to: Arc::new(Mutex::new(None)), moving: Arc::new(Mutex::new(None)), updating: Arc::new(Mutex::new(None)), quotas: HashMap::new(), quotas_for: None, aws_looks: HashMap::new(), aws_copying: HashMap::new(), aws_looking: Default::default(), aws_behind: HashMap::new(), budget_lifted: HashMap::new(), seen: HashMap::new(), flash: None, views: None, refreshing: false, measured_at: 0, measuring: false, cf_month: None, modal_months: HashMap::new(), aws_missing: Arc::new(Mutex::new(HashMap::new())), answered: HashSet::new(), first_asked: HashMap::new(), last_good: HashMap::new() }
     }
 
@@ -1220,6 +1226,7 @@ impl Dashboard {
         let its = match &kept.plane { Some(Plane::Modal { workspace, .. }) => workspaces.iter().position(|m| &m.workspace == workspace), _ => None };
         if d.modal.is_none() && !workspaces.is_empty() { d.modal = Some(workspaces.remove(its.unwrap_or(0))) }
         d.modal_others = workspaces.into_iter().filter(|m| Some(&m.workspace) != d.modal.as_ref().map(|h| &h.workspace)).collect();
+        if d.azure.is_none() { d.azure = kept.azure }
         d.aws_ended = kept.aws_ended && d.aws.is_none();
         (d.cf_ended, d.modal_ended) = (kept.cloudflare_ended && d.cf.is_none(), kept.modal_ended && d.modal.is_none());
         // (One signed in to again since, by another SuperCI, is not ended.)
@@ -1249,7 +1256,7 @@ impl Dashboard {
     /// The port this dashboard is served on.
     fn port(&self) -> u16 { self.base.rsplit(':').next().and_then(|p| p.parse().ok()).unwrap_or(oauth_port()) }
 
-    fn signed_in_with(&self, cloud: &str) -> bool { match cloud { "aws" => self.aws.is_some(), "cloudflare" => self.cf.is_some(), _ => self.modal.is_some() } }
+    fn signed_in_with(&self, cloud: &str) -> bool { match cloud { "aws" => self.aws.is_some(), "azure" => self.azure.is_some(), "cloudflare" => self.cf.is_some(), _ => self.modal.is_some() } }
 
     /// The task is done: what to say in the terminal.
     fn task_done(&self) -> Option<String> {
@@ -1609,6 +1616,7 @@ impl Dashboard {
         for a in self.aws_accounts() { at.push(format!("AWS account {}", a.account_id)) }
         if self.cf.is_some() { at.push(if self.cf_given { "Cloudflare (a token given for this run)".to_string() } else { "Cloudflare".to_string() }) }
         for m in self.modal_accounts() { at.push(format!("Modal workspace {}", m.workspace)) }
+        if let Some(a) = &self.azure { at.push(format!("Azure subscription {}", a.subscription_id)) }
         if at.is_empty() { None } else { Some(at.join(", ")) }
     }
 
@@ -1784,6 +1792,7 @@ impl Dashboard {
             aws_more: self.aws_accounts().into_iter().skip(1).collect(),
             modal: if self.modal_given { None } else { self.modal.clone() },
             modal_more: self.modal_others.clone(),
+            azure: if self.azure_given { None } else { self.azure.clone() },
             key: Some(Key { name: self.status_secret.clone(), value: self.status_key.clone(), planes }),
             plane: self.planes.get(used).filter(|p| !matches!(p, Plane::Seen { .. })).cloned().or_else(|| self.kept_plane.clone()),
             planes_more: self.planes.iter().enumerate().filter(|(i, p)| *i != used && !matches!(p, Plane::Seen { .. })).map(|(_, p)| p.clone()).collect(),
@@ -1877,6 +1886,7 @@ impl Dashboard {
             "/github/callback" => self.manifest_state.as_ref().is_some_and(|(s, ..)| is(s)),
             "/github/installed" => self.github_for.is_some() || self.github_expected.is_some(),
             "/oauth/modal" => self.modal_pending.is_some(),
+            "/" => self.azure_pending.as_ref().is_some_and(|p| is(&p.state)),
             _ => false,
         }
     }
@@ -3015,6 +3025,54 @@ impl Dashboard {
                 self.return_to.clear();
                 Ok(leave(&link, "AWS").with_header("set-cookie", &last_used_cookie("aws")))
             }
+            ("GET", "/connect/azure") | ("POST", "/azure/signin") => {
+                if req.method == "POST" { self.return_to = safe_return(&field("next")) } else { self.return_to.clear() }
+                let (link, pending) = azure::authorize(&format!("http://localhost:{}", self.port()));
+                self.azure_pending = Some(pending);
+                if self.task.is_some() { println!("Sign in with Microsoft in the browser tab that opened.") }
+                Ok(leave(&link, "Microsoft").with_header("set-cookie", &last_used_cookie("azure")))
+            }
+            // Back from Microsoft's sign-in (see `azure_callback`).
+            ("GET", "/") if self.azure_pending.as_ref().is_some_and(|p| safe_eq(q("state").as_bytes(), p.state.as_bytes())) => {
+                let pending = self.azure_pending.take().unwrap();
+                if !q("error").is_empty() { return Ok(message(400, "The Microsoft sign-in was not completed", &esc(q("error_description")))) }
+                let session = azure::exchange(pending, q("code"))?;
+                println!("Signed in to Azure subscription {} as {}.", session.subscription_id, session.who);
+                self.azure = Some(session);
+                self.azure_given = false;
+                self.keep();
+                Ok(back_to("Signed in with Microsoft", "Back to the dashboard…", &self.back_url(&self.return_to)))
+            }
+            // Azure's machines for this control plane, in the subscription signed in to: what it needs there made with
+            // that sign-in (see `azure::connect_runners`), then the control plane told, which checks it can use them.
+            ("POST", "/runners/azure") => {
+                let plane = self.plane()?;
+                let regions: Vec<String> = field("region").split(',').map(|r| r.trim().to_ascii_lowercase()).filter(|r| !r.is_empty()).collect();
+                if regions.is_empty() || !regions.iter().all(|r| superci_core::spec::azure_region(r)) { return Ok(message(400, "Say which Azure regions", "As Azure writes them, the first where its machines start first: swedencentral, germanywestcentral.")) }
+                let Some(status) = status_soon(plane.url(), &self.status_key) else {
+                    return Ok(message(503, "The control plane did not answer yet", "It is starting with a new setting. Try again in a few seconds."))
+                };
+                if status["azure_runners"] != true { return Ok(message(409, "Update the control plane first", "Azure runners need a newer control plane: update it on the Control plane page (or `superci planes update`).")) }
+                let mut session = self.azure.clone().ok_or("Sign in with Microsoft first: `superci login azure`.")?;
+                if !field("subscription").is_empty() { session.subscription_id = field("subscription") }
+                eprintln!("Making the control plane's identity, role and networks in Azure subscription {}…", session.subscription_id);
+                let connected = azure::connect_runners(&mut session, plane.url(), plane.plane_id(), &regions)?;
+                // (Nobody has the other half of this key: Azure makes no Linux machine without one.)
+                let ssh_key = superci_core::crypto::RsaKeyStore::generate().ssh_public()?;
+                let body = serde_json::json!({ "tenantId": connected.tenant_id, "subscriptionId": session.subscription_id, "clientId": connected.client_id, "region": regions[0], "regions": regions, "sshKey": ssh_key });
+                // (Microsoft Entra takes a few minutes to know a new identity's federated credential everywhere.)
+                let mut asked = 0;
+                let said = loop {
+                    let said = cloudflare::plane_post(plane.url(), &self.status_key, "/azure/accounts", &body)?;
+                    asked += 1;
+                    if said["connected"] == true || asked == 36 { break said }
+                    aws::pause(5000);
+                };
+                if field("subscription").is_empty() { self.azure = Some(session) }
+                if said["connected"] != true { return Ok(message(502, "Azure did not let the control plane use its identity yet", &esc(said["error"].as_str().unwrap_or("Try again in a minute.")))) }
+                self.views = None;
+                Ok(Response::redirect("/?p=runners"))
+            }
             ("GET", "/connect/modal") => {
                 if self.task.is_some() { println!("Approve it in Modal's tab. Modal's page stays where it is afterwards: this ends by itself, and the tab can be closed.") }
                 let pending = modal::authorize(&format!("{}/oauth/modal", self.base))?;
@@ -3073,7 +3131,35 @@ impl Dashboard {
                 };
                 let records = view::records_in(&status);
                 let further = records.runners.iter().any(|r| r.name == cloud && !r.gone);
-                if !further && !["aws", "cloudflare", "modal"].contains(&cloud.as_str()) { return Ok(message(400, "Unknown provider", "")) }
+                if cloud == AZURE_ON_DEMAND { return Ok(message(400, "Remove it by its account's word", "azure-on-demand goes with azure.")) }
+                if !further && !["aws", "azure", "cloudflare", "modal"].contains(&cloud.as_str()) { return Ok(message(400, "Unknown provider", "")) }
+                // Azure's machines, spot and on-demand together: out of the order, the connection forgotten, then its
+                // resource group (machines, networks, identity) and its role removed with the sign-in.
+                if cloud == "azure" {
+                    let running = running_on(&status, "azure") + running_on(&status, AZURE_ON_DEMAND);
+                    if running > 0 && field("stop") != "on" { return Ok(message(409, &format!("{running} job{} running on Azure", if running == 1 { " is" } else { "s are" }), "Remove it when they finish, or stop them as you remove it.")) }
+                    let subscription = status["azure"]["subscription_id"].as_str().unwrap_or_default().to_string();
+                    let mut session = if only { None } else {
+                        let mut s = self.azure.clone().ok_or("Sign in with Microsoft first (`superci login azure`), or remove it from SuperCI only.")?;
+                        if !subscription.is_empty() { s.subscription_id = subscription.clone() }
+                        Some(s)
+                    };
+                    let was: Routing = serde_json::from_value(status["routing"].clone()).unwrap_or_default();
+                    let mut routing = was.clone();
+                    routing.order.retain(|p| p.cloud != "azure" && p.cloud != AZURE_ON_DEMAND);
+                    self.put_as_said(&plane, &status, settings_doc(Some(&was), None), settings_doc(Some(&routing), None))?;
+                    cloudflare::plane_post(plane.url(), &self.status_key, "/azure/forget", &serde_json::json!({}))?;
+                    let forgotten = wait_for(plane.url(), &self.status_key, |s| !provider_connected(s, "azure"));
+                    let id = plane.plane_id().to_string();
+                    let left = match &mut session {
+                        Some(s) if forgotten => azure::disconnect_runners(s, &id).err().map(|e| format!("in Azure subscription {subscription}: the resource group superci-{id} and the role \"SuperCI machines {id}\" ({e})")),
+                        Some(_) => Some("its part in Azure: the control plane had not taken the change yet. Add Azure again and remove it in a moment".into()),
+                        None => Some(format!("in Azure subscription {subscription}: the resource group superci-{id} and the role \"SuperCI machines {id}\" (add Azure again and remove it while signed in to delete them)")),
+                    };
+                    self.views = None;
+                    self.flash = Some(format!("Removed Azure.{}", left.map(|l| format!(" Left: {l}.")).unwrap_or_default()));
+                    return Ok(Response::redirect("/?p=runners"))
+                }
                 let is_modal = records.provider_of(&cloud) == "modal";
                 // (A runner's Functions go with it; to stop using them, they are taken out of the order.)
                 if records.modal_function(&cloud) { return Ok(message(400, "Take it out of the order, or remove its runner", &format!("{} goes with {}.", esc(&cloud), esc(records.launcher_word(&cloud))))) }
@@ -6174,6 +6260,7 @@ fn running_on(status: &serde_json::Value, cloud: &str) -> usize {
 fn provider_connected(status: &serde_json::Value, cloud: &str) -> bool {
     match cloud {
         "aws" => status["aws"]["connected"] == true,
+        "azure" => status["azure"]["connected"] == true,
         c if status["aws_further"].as_array().is_some_and(|f| f.iter().any(|a| a["name"] == c)) => status["aws_further"].as_array().is_some_and(|f| f.iter().any(|a| a["name"] == c && a["connected"] == true)),
         c => (status["containers"] == true && status["own_cloud"].as_str().unwrap_or("cloudflare") == c) || status["launchers"].as_array().is_some_and(|a| a.iter().any(|a| a["cloud"] == c)),
     }
@@ -7831,7 +7918,7 @@ fn admit(key: &str, req: &Req) -> Option<Response> {
         return Some(message(403, "Not from your dashboard", "Changes are made from the dashboard's own page. Nothing has changed."));
     }
     // Redirects back from GitHub, Cloudflare, AWS and Modal come from their sites: no cookie; the state they carry guards them.
-    if !req.cookie.as_deref().is_some_and(|c| safe_eq(c.as_bytes(), key.as_bytes())) && !CALLBACKS.contains(&req.path.as_str()) {
+    if !req.cookie.as_deref().is_some_and(|c| safe_eq(c.as_bytes(), key.as_bytes())) && !CALLBACKS.contains(&req.path.as_str()) && !azure_callback(req) {
         return Some(message(403, "This tab is not connected to your dashboard", &format!("Open the link `superci dashboard` printed in your terminal when it started (it begins with http://{}/?k=). Nothing has changed.", esc(&req.host))));
     }
     None
@@ -7840,6 +7927,10 @@ fn admit(key: &str, req: &Req) -> Option<Response> {
 /// Where GitHub, Cloudflare, AWS and Modal come back to: their addresses were fixed when the sign-in began, and name
 /// no workspace.
 const CALLBACKS: [&str; 4] = ["/github/callback", "/github/installed", "/oauth/callback", "/oauth/modal"];
+
+/// Microsoft's sign-in comes back to this computer's root (`http://localhost:<port>/`, the only path its client for
+/// developer tools may be sent back to), with its code and the state it was sent with.
+fn azure_callback(req: &Req) -> bool { req.method == "GET" && req.path == "/" && ["code", "state"].iter().all(|n| req.query.iter().any(|(k, _)| k == *n)) || req.query.iter().any(|(k, v)| k == "error" && v.starts_with("access_denied")) && req.path == "/" }
 
 /// One request: admitted, then handed to the dashboard of the workspace it names. With one workspace none needs
 /// naming. With several, a page's address says which (one that says none is sent on to the one the program was
@@ -7887,7 +7978,7 @@ fn respond(hub: &Hub, req: &Req) -> Response {
     let name = match named {
         Some(w) if hub.has(&w) => w,
         Some(_) => return gone("That workspace is not kept on this computer", "Open one from the list of workspaces. Nothing has changed."),
-        None if CALLBACKS.contains(&req.path.as_str()) => match hub.awaiting(req).or_else(|| hub.first()) { Some(w) => w, None => return message(400, "This sign-in has expired", "Start again from the dashboard.") },
+        None if CALLBACKS.contains(&req.path.as_str()) || azure_callback(req) => match hub.awaiting(req).or_else(|| hub.first()) { Some(w) => w, None => return message(400, "This sign-in has expired", "Start again from the dashboard.") },
         None => match hub.first() {
             // A page: its address is given the name, so that everything done on it says which workspace it is for.
             Some(first) if several && page && q("fragment") != "1" => {

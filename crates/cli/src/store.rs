@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::plane::Plane;
-use crate::{aws, cloudflare, modal};
+use crate::{aws, azure, cloudflare, modal};
 
 /// What is kept: each cloud's sign-in, the key the control planes were handed (with the name it is stored under
 /// there, which says when it expires) and which of them have it, and the control plane in use.
@@ -30,6 +30,9 @@ pub struct Kept {
     /// Further Modal workspaces signed in to (`superci login modal --add`). By #6, Taras Kornichuk.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub modal_more: Vec<modal::Session>,
+    /// Azure's sign-in (Microsoft's, for one subscription).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub azure: Option<azure::Session>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<Key>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -76,7 +79,7 @@ pub struct About {
 pub struct Key { pub name: String, pub value: String, pub planes: Vec<String> }
 
 impl Kept {
-    pub fn signed_in(&self) -> bool { self.cloudflare.is_some() || self.aws.is_some() || !self.aws_more.is_empty() || self.modal.is_some() || !self.modal_more.is_empty() }
+    pub fn signed_in(&self) -> bool { self.azure.is_some() || self.cloudflare.is_some() || self.aws.is_some() || !self.aws_more.is_empty() || self.modal.is_some() || !self.modal_more.is_empty() }
     /// Worth keeping: a sign-in, or what is left of one that ended (the control plane, and the key it is read with:
     /// what the dashboard keeps always has one).
     pub fn worth_keeping(&self) -> bool { self.signed_in() || ((self.aws_ended || self.cloudflare_ended || self.modal_ended || !self.aws_ended_in.is_empty() || !self.modal_ended_in.is_empty()) && self.plane.is_some()) }

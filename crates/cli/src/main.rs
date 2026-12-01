@@ -8,6 +8,9 @@
 //! this binary.
 mod agents;
 mod aws;
+mod azure;
+#[cfg(test)]
+mod azure_live;
 mod aws_budget;
 mod aws_plane;
 mod cloudflare;

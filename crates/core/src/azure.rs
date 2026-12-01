@@ -65,15 +65,16 @@ pub fn gone(e: &str) -> bool { ["ResourceNotFound", "NotFound", "ResourceGroupNo
 /// all), does not offer the size there, or the subscription's limits are reached. The next size, or the next region,
 /// may have it.
 pub fn out_of_room(e: &str) -> bool {
-    ["SkuNotAvailable", "AllocationFailed", "ZonalAllocationFailed", "OverconstrainedAllocationRequest", "OverconstrainedZonalAllocationRequest", "QuotaExceeded"].iter().any(|c| e.starts_with(c)) || unoffered(e)
+    ["SkuNotAvailable", "RequestDisallowedByAzure", "AllocationFailed", "ZonalAllocationFailed", "OverconstrainedAllocationRequest", "OverconstrainedZonalAllocationRequest", "QuotaExceeded"].iter().any(|c| e.starts_with(c)) || unoffered(e)
 }
 
 /// Whether a refusal was for the subscription's limits (its vCPUs of a family, of a region, or of spot machines).
 pub fn at_limit(e: &str) -> bool { e.starts_with("QuotaExceeded") }
 
-/// Whether a limit that refused a machine holds for every size in its region (the region's vCPUs in all, or its spot
-/// vCPUs), not for one family of sizes: no other size is worth asking for there.
-pub fn region_full(e: &str) -> bool { at_limit(e) && (e.contains("LowPriorityCores") || e.contains("Total Regional Cores")) }
+/// Whether a refusal holds for every size in its region: a limit of the region's vCPUs in all, or of its spot vCPUs
+/// (not of one family of sizes), or a region Azure takes no new machines of this subscription's in ("not accepting new
+/// customers"). No other size is worth asking for there.
+pub fn region_full(e: &str) -> bool { (at_limit(e) && (e.contains("LowPriorityCores") || e.contains("Total Regional Cores"))) || e.starts_with("RequestDisallowedByAzure") }
 
 /// Whether Azure said it has no such size (in that region, or for this subscription): not asked again for a day.
 pub fn unoffered(e: &str) -> bool { e.starts_with("InvalidParameter") && e.contains("vmSize") }
@@ -101,17 +102,18 @@ fn group_path(subscription: &str, group: &str) -> String { format!("/subscriptio
 fn machine_path(subscription: &str, group: &str, name: &str) -> String { format!("{}/providers/Microsoft.Compute/virtualMachines/{name}", group_path(subscription, group)) }
 
 /// The families of machine sizes jobs run on, each with a disk of its own that the job's disk is put on (it costs
-/// nothing more, and nothing of a job outlives its machine): how its sizes are named (`N`: the CPUs), its memory for
-/// each CPU (GiB), whether it is arm64, its own disk for each CPU (GiB), where on it Azure puts an operating system's
-/// disk, and its largest size. AMD's and Intel's of the sixth and fifth generation, and Azure's own arm64 (Cobalt)
-/// before Ampere's; the newest first.
-const FAMILIES: [(&str, u32, bool, f64, &str, u32); 16] = [
-    ("Standard_DNalds_v6", 2, false, 55.0, "NvmeDisk", 96), ("Standard_DNlds_v6", 2, false, 55.0, "NvmeDisk", 96), ("Standard_DNlds_v5", 2, false, 37.5, "ResourceDisk", 96),
-    ("Standard_DNads_v6", 4, false, 55.0, "NvmeDisk", 96), ("Standard_DNds_v6", 4, false, 55.0, "NvmeDisk", 96), ("Standard_DNads_v5", 4, false, 37.5, "ResourceDisk", 96), ("Standard_DNds_v5", 4, false, 37.5, "ResourceDisk", 96),
-    ("Standard_ENads_v6", 8, false, 55.0, "NvmeDisk", 96), ("Standard_ENads_v5", 8, false, 37.5, "ResourceDisk", 96), ("Standard_ENds_v5", 8, false, 37.5, "ResourceDisk", 96),
-    ("Standard_DNplds_v6", 2, true, 55.0, "NvmeDisk", 96), ("Standard_DNplds_v5", 2, true, 37.5, "ResourceDisk", 64),
-    ("Standard_DNpds_v6", 4, true, 55.0, "NvmeDisk", 96), ("Standard_DNpds_v5", 4, true, 37.5, "ResourceDisk", 64),
-    ("Standard_ENpds_v6", 8, true, 55.0, "NvmeDisk", 96), ("Standard_ENpds_v5", 8, true, 37.5, "ResourceDisk", 32),
+/// nothing more, it is the fastest disk the size has, and nothing of a job outlives its machine): how its sizes are
+/// named (`N`: the CPUs), its memory for each CPU (GiB), whether it is arm64, its own disk for each CPU (GiB), where on
+/// it Azure puts an operating system's disk, and its largest size. AMD's and Intel's of the seventh, sixth and fifth
+/// generation, Azure's own arm64 (Cobalt) and Ampere's; the newest first. A spot machine is asked for at the least
+/// costly first, whatever its family (see `plane`); an on-demand one in this order.
+const FAMILIES: [(&str, u32, bool, f64, &str, u32); 22] = [
+    ("Standard_DNalds_v7", 2, false, 55.0, "NvmeDisk", 96), ("Standard_DNlds_v7", 2, false, 55.0, "NvmeDisk", 96), ("Standard_DNalds_v6", 2, false, 55.0, "NvmeDisk", 96), ("Standard_DNlds_v6", 2, false, 55.0, "NvmeDisk", 96), ("Standard_DNlds_v5", 2, false, 37.5, "ResourceDisk", 96),
+    ("Standard_DNads_v7", 4, false, 55.0, "NvmeDisk", 96), ("Standard_DNds_v7", 4, false, 55.0, "NvmeDisk", 96), ("Standard_DNads_v6", 4, false, 55.0, "NvmeDisk", 96), ("Standard_DNds_v6", 4, false, 55.0, "NvmeDisk", 96), ("Standard_DNads_v5", 4, false, 37.5, "ResourceDisk", 96),
+    ("Standard_ENads_v7", 8, false, 55.0, "NvmeDisk", 96), ("Standard_ENds_v7", 8, false, 55.0, "NvmeDisk", 96), ("Standard_ENads_v6", 8, false, 55.0, "NvmeDisk", 96), ("Standard_ENads_v5", 8, false, 37.5, "ResourceDisk", 96),
+    ("Standard_DNplds_v7", 2, true, 55.0, "NvmeDisk", 96), ("Standard_DNplds_v6", 2, true, 55.0, "NvmeDisk", 96),
+    ("Standard_DNpds_v7", 4, true, 55.0, "NvmeDisk", 96), ("Standard_DNpds_v6", 4, true, 55.0, "NvmeDisk", 96), ("Standard_DNpds_v5", 4, true, 37.5, "ResourceDisk", 64),
+    ("Standard_ENpds_v7", 8, true, 55.0, "NvmeDisk", 96), ("Standard_ENpds_v6", 8, true, 55.0, "NvmeDisk", 96), ("Standard_ENpds_v5", 8, true, 37.5, "ResourceDisk", 32),
 ];
 
 /// The CPUs a family's sizes have, up to its largest.
@@ -417,4 +419,242 @@ pub fn runner_user_data(work: &Work, max_minutes: u32, notice: Option<&str>) -> 
     };
     let Some(url) = notice else { return Ok(script) };
     Ok(script.replacen(at, &format!("{}{at}", SPOT_WATCH.replace("NOTICE_URL", url).replace("STOP_RUNNER", stop).replace("RUNNER_PROCESS", process)), 1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::Response;
+    use std::cell::RefCell;
+
+    /// Azure as a test has it: each request answered in turn by `answer` (method, address, body), every one kept.
+    struct Fake<F: Fn(&str, &str, &str) -> (u16, serde_json::Value)>(F, RefCell<Vec<(String, String, String)>>);
+    #[async_trait::async_trait(?Send)]
+    impl<F: Fn(&str, &str, &str) -> (u16, serde_json::Value)> Http for Fake<F> {
+        async fn send(&self, r: Request) -> Result<Response> {
+            let body = String::from_utf8_lossy(&r.body).to_string();
+            self.1.borrow_mut().push((r.method.clone(), r.url.clone(), body.clone()));
+            let (status, v) = (self.0)(&r.method, &r.url, &body);
+            if status == 0 { return Err("connection dropped".into()) }
+            Ok(Response::new(status, "application/json", v.to_string()))
+        }
+    }
+    fn fake<F: Fn(&str, &str, &str) -> (u16, serde_json::Value)>(f: F) -> Fake<F> { Fake(f, RefCell::default()) }
+    struct At;
+    impl Clock for At { fn now_ms(&self) -> u64 { 1_800_000_000_000 } }
+    struct Still(RefCell<u32>);
+    #[async_trait::async_trait(?Send)]
+    impl Timer for Still { async fn wake_in(&self, _: u64) -> Result<()> { Ok(()) } async fn pause(&self, _: u64) { *self.0.borrow_mut() += 1 } }
+    fn error(code: &str, message: &str) -> serde_json::Value { serde_json::json!({ "error": { "code": code, "message": message } }) }
+    fn spec(label: &str) -> Spec { Spec::parse(label, "superci").unwrap().unwrap() }
+    fn names(s: &[MachineSize]) -> Vec<&str> { s.iter().map(|s| s.name.as_str()).collect() }
+
+    #[test]
+    fn sizes_fit_the_cpus_and_memory_asked_for_the_least_memory_first() {
+        // The standard machine: 4 CPUs and 8 GiB, of the families with 2 GiB a CPU, the newest first; then 4 GiB a CPU.
+        assert_eq!(names(&sizes(&Spec::default()))[..6], ["Standard_D4alds_v7", "Standard_D4lds_v7", "Standard_D4alds_v6", "Standard_D4lds_v6", "Standard_D4lds_v5", "Standard_D4ads_v7"]);
+        // 8 CPUs with 4 GiB each (as a label's CPUs alone ask): the general families, then the compute ones at twice
+        // the CPUs for the memory; no memory family beside them.
+        let general = sizes(&spec("superci/cpu=8"));
+        assert_eq!(names(&general)[..6], ["Standard_D8ads_v7", "Standard_D8ds_v7", "Standard_D8ads_v6", "Standard_D8ds_v6", "Standard_D8ads_v5", "Standard_D16alds_v7"]);
+        assert!(general.iter().all(|s| s.ram_gb == 32 && !s.name.starts_with("Standard_E")), "{general:?}");
+        // More memory than a general family has for the CPUs: a memory family at that size first (the fewest CPUs),
+        // then a general one larger.
+        let memory = sizes(&spec("superci/cpu=2/ram=16"));
+        assert_eq!(names(&memory)[..4], ["Standard_E2ads_v7", "Standard_E2ds_v7", "Standard_E2ads_v6", "Standard_E2ads_v5"]);
+        assert!(memory.iter().any(|s| s.name == "Standard_D4ads_v7"), "{memory:?}");
+        // 3 CPUs is the next size up; 96 is the largest; above it, none.
+        assert_eq!(sizes(&spec("superci/cpu=3"))[0].cpus, 4);
+        assert!(sizes(&spec("superci/cpu=96/ram=384")).iter().all(|s| s.cpus == 96) && sizes(&spec("superci/cpu=128")).is_empty());
+        // arm64: Azure's Cobalt; Ampere's v5 families stop at 64 and 32 CPUs.
+        let arm = sizes(&spec("superci/arch=arm64/cpu=64/ram=512"));
+        assert_eq!(names(&arm), ["Standard_E64pds_v7", "Standard_E64pds_v6"]);
+        assert_eq!(names(&sizes(&spec("superci/arch=arm64")))[0], "Standard_D4plds_v7");
+        // A size's own disk: 55 GiB a CPU (an NVMe disk), 440 at most up to 48 CPUs and 880 above; 37.5 GiB on v5.
+        let own = |name: &str, s: &Spec| sizes(s).into_iter().find(|m| m.name == name).map(|m| (m.own_disk_gb, m.placement));
+        assert_eq!(own("Standard_D2alds_v7", &spec("superci/cpu=2/ram=4")), Some((110, "NvmeDisk")));
+        assert_eq!(own("Standard_D16ads_v7", &spec("superci/cpu=16")), Some((440, "NvmeDisk")));
+        assert_eq!(own("Standard_D64ads_v7", &spec("superci/cpu=64")), Some((880, "NvmeDisk")));
+        assert_eq!(own("Standard_D4lds_v5", &Spec::default()), Some((150, "ResourceDisk")));
+    }
+
+    #[test]
+    fn what_azure_says_is_read_for_what_it_means() {
+        let e = |code: &str, message: &str| said(&serde_json::json!({ "code": code, "message": message }), 409);
+        assert_eq!(e("OperationNotAllowed", "Operation could not be completed as it results in exceeding approved LowPriorityCores quota."), "QuotaExceeded: Operation could not be completed as it results in exceeding approved LowPriorityCores quota.");
+        assert_eq!(e("OperationNotAllowed", "The operation is not allowed for this VM."), "OperationNotAllowed: The operation is not allowed for this VM.");
+        assert_eq!(said(&serde_json::Value::Null, 502), "HTTP 502: ");
+        for room in ["SkuNotAvailable: no", "AllocationFailed: no", "ZonalAllocationFailed: no", "OverconstrainedAllocationRequest: no", "QuotaExceeded: StandardDadsv7Family", "RequestDisallowedByAzure: not accepting new customers", "InvalidParameter: The requested VM size 'vmSize' Standard_X is not available"] {
+            assert!(out_of_room(room), "{room}")
+        }
+        assert!(!out_of_room("AuthorizationFailed: no") && !out_of_room("InvalidParameter: adminUsername"));
+        assert!(region_full("QuotaExceeded: exceeding approved LowPriorityCores quota") && region_full("QuotaExceeded: Total Regional Cores") && region_full("RequestDisallowedByAzure: no"));
+        assert!(!region_full("QuotaExceeded: StandardDadsv7Family") && !region_full("SkuNotAvailable: no"));
+        assert!(unoffered("InvalidParameter: The requested size for resource 'x' is currently not available in location. 'vmSize'") && !unoffered("SkuNotAvailable: vmSize"));
+        assert_eq!((word("SkuNotAvailable: The requested VM size"), word("plain")), ("SkuNotAvailable", "plain"));
+        assert!(gone("ResourceNotFound: x") && gone("HTTP 404: ") && !gone("Conflict: x"));
+        assert_eq!(machine_name("8726842659909727", "Ab-c_D9xyz"), "superci-8726842659909727-abcd9x");
+    }
+
+    fn launch<'a>(sizes: &'a [MachineSize], skip: &'a [String], tags: &'a [(String, String)], timer: &'a Still, spot: bool) -> Launch<'a> {
+        Launch { subscription: "sub", group: "superci-p1", region: "swedencentral", name: "superci-7-abc", sizes, skip, ubuntu: "ubuntu26", arm: false, user_data: "#!/bin/bash\necho hi\n",
+            disk_gb: 60, tags, spot, ssh_key: "ssh-rsa AAAA", clock: &At, timer }
+    }
+
+    #[test]
+    fn a_machine_is_asked_for_size_after_size_until_azure_finds_one_a_place() {
+        let tags = vec![("superci-plane".to_string(), "p1".to_string())];
+        let all = sizes(&Spec::default());
+        // The first size refused at once, the second taken and then given no place (removed again), the third up.
+        let azure = fake(|method, url, body| {
+            let put = method == "PUT";
+            match () {
+                _ if put && body.contains("Standard_D4alds_v7") => (409, error("SkuNotAvailable", "The requested VM size for resource 'x' is currently not available")),
+                _ if put => (201, serde_json::json!({})),
+                _ if method == "DELETE" => (202, serde_json::json!({})),
+                _ if url.contains("/instanceView") => (200, serde_json::json!({ "statuses": [{ "code": "ProvisioningState/creating" }] })),
+                _ => (404, serde_json::Value::Null),
+            }
+        });
+        let timer = Still(RefCell::new(0));
+        let mut told = Told::default();
+        let started = futures::executor::block_on(start(&azure, "tok", &launch(&all, &[], &tags, &timer, true), &mut told)).unwrap();
+        // (Still on its way after the looks: taken as started, a sweep looks again.)
+        assert_eq!((started.id.as_str(), started.size.name.as_str(), started.own_disk), ("superci-7-abc", "Standard_D4lds_v7", true));
+        assert_eq!(told.refused, vec![("Standard_D4alds_v7".to_string(), "SkuNotAvailable".to_string())]);
+        assert_eq!(told.asked.iter().map(|a| a.1.as_str()).collect::<Vec<_>>(), ["SkuNotAvailable", "started"]);
+        assert_eq!(*timer.0.borrow(), LOOKS.0 as u32, "looked at {} times, waiting between", LOOKS.0 + 1);
+        let calls = azure.1.borrow();
+        let put: serde_json::Value = serde_json::from_str(&calls.iter().filter(|c| c.0 == "PUT").last().unwrap().2).unwrap();
+        let p = &put["properties"];
+        assert_eq!((p["priority"].as_str(), p["evictionPolicy"].as_str(), p["billingProfile"]["maxPrice"].as_i64()), (Some("Spot"), Some("Delete"), Some(-1)));
+        assert_eq!(p["storageProfile"]["imageReference"]["offer"], "ubuntu-26_04-lts");
+        assert_eq!(p["storageProfile"]["osDisk"]["diffDiskSettings"], serde_json::json!({ "option": "Local", "placement": "NvmeDisk" }));
+        assert_eq!(p["networkProfile"]["networkInterfaceConfigurations"][0]["properties"]["ipConfigurations"][0]["properties"]["subnet"]["id"], "/subscriptions/sub/resourceGroups/superci-p1/providers/Microsoft.Network/virtualNetworks/superci-swedencentral/subnets/machines");
+        assert_eq!((put["tags"]["superci-plane"].as_str(), p["osProfile"]["customData"].as_str()), (Some("p1"), Some(crate::crypto::b64(b"#!/bin/bash\necho hi\n").as_str())));
+        assert!(calls.iter().all(|c| c.0 != "DELETE"), "nothing to remove");
+    }
+
+    #[test]
+    fn a_machine_azure_finds_no_place_for_is_removed_and_the_next_size_asked() {
+        let tags = vec![];
+        let all = sizes(&Spec::default());
+        let asked = RefCell::new(String::new());
+        let azure = fake(|method, url, body| {
+            if method == "PUT" { *asked.borrow_mut() = body.to_string(); return (201, serde_json::json!({})) }
+            if method == "DELETE" { return (404, error("ResourceNotFound", "gone already")) }
+            if url.contains("/instanceView") {
+                if asked.borrow().contains("Standard_D4alds_v7") { return (200, serde_json::json!({ "statuses": [{ "code": "ProvisioningState/failed/AllocationFailed", "message": "Allocation failed." }] })) }
+                return (200, serde_json::json!({ "statuses": [{ "code": "ProvisioningState/succeeded" }, { "code": "PowerState/running" }] }))
+            }
+            (500, serde_json::Value::Null)
+        });
+        let timer = Still(RefCell::new(0));
+        let mut told = Told::default();
+        let started = futures::executor::block_on(start(&azure, "tok", &launch(&all, &[], &tags, &timer, false), &mut told)).unwrap();
+        assert_eq!(started.size.name, "Standard_D4lds_v7");
+        assert_eq!(told.refused, vec![("Standard_D4alds_v7".to_string(), "AllocationFailed".to_string())]);
+        let calls = azure.1.borrow();
+        assert_eq!(calls.iter().filter(|c| c.0 == "DELETE").count(), 1, "the one Azure found no place for, removed (not there: fine)");
+        assert!(calls[0].2.contains("\"priority\"") == false, "on-demand asks for no priority");
+        assert_eq!(*timer.0.borrow(), 0, "up at the first look");
+    }
+
+    #[test]
+    fn a_launch_stops_at_what_no_other_size_would_change() {
+        let tags = vec![];
+        let all = sizes(&Spec::default());
+        let timer = Still(RefCell::new(0));
+        let run = |azure: &dyn Http, skip: &[String]| { let mut told = Told::default(); let r = futures::executor::block_on(start(azure, "tok", &launch(&all, skip, &tags, &timer, true), &mut told)); (r, told) };
+        // The region's spot vCPUs: no other size is asked for.
+        let full = fake(|_, _, _| (409, error("OperationNotAllowed", "Operation could not be completed as it results in exceeding approved LowPriorityCores quota. Current Limit: 3")));
+        let (r, told) = run(&full, &[]);
+        assert!(r.unwrap_err().starts_with("QuotaExceeded") && told.asked.len() == 1);
+        // Something else wrong with the request (a permission): said at once.
+        let refused = fake(|_, _, _| (403, error("AuthorizationFailed", "The client does not have authorization")));
+        assert!(run(&refused, &[]).0.unwrap_err().starts_with("AuthorizationFailed"));
+        // No room in any size: MAX_TRIES of them asked, those to skip not among them, and the last refusal said.
+        let none = fake(|_, _, _| (409, error("SkuNotAvailable", "none")));
+        let skip = vec![all[0].name.clone()];
+        let (r, told) = run(&none, &skip);
+        assert_eq!((r.unwrap_err().as_str(), told.asked.len()), ("SkuNotAvailable: none", MAX_TRIES));
+        assert!(!told.asked.iter().any(|a| a.0 == all[0].name));
+        // Every size skipped: Azure is asked nothing.
+        let names: Vec<String> = all.iter().map(|s| s.name.clone()).collect();
+        let (r, told) = run(&none, &names);
+        assert!(r.unwrap_err().starts_with("SkuNotAvailable: Azure has no machine size for it in swedencentral") && told.asked.is_empty());
+        // A request that cannot be made at all.
+        let dropped = fake(|_, _, _| (0, serde_json::Value::Null));
+        assert_eq!(run(&dropped, &[]).0.unwrap_err(), "connection dropped");
+    }
+
+    #[test]
+    fn how_a_machine_stands_is_read_from_its_instance_view() {
+        let stand = |status: u16, v: serde_json::Value| futures::executor::block_on(standing(&fake(move |_, _, _| (status, v.clone())), "t", "s", "g", "m"));
+        assert_eq!(stand(200, serde_json::json!({ "statuses": [{ "code": "ProvisioningState/succeeded" }, { "code": "PowerState/running" }] })), Ok(Standing::Up));
+        assert_eq!(stand(200, serde_json::json!({ "statuses": [{ "code": "ProvisioningState/creating" }] })), Ok(Standing::Coming));
+        assert_eq!(stand(200, serde_json::json!({ "statuses": [{ "code": "ProvisioningState/failed/ZonalAllocationFailed", "message": "no room" }] })), Ok(Standing::Failed("ZonalAllocationFailed: no room".into())));
+        assert_eq!(stand(200, serde_json::json!({ "statuses": [{ "code": "ProvisioningState/failed", "message": "?" }] })), Ok(Standing::Failed("ProvisioningFailed: ?".into())));
+        assert_eq!(stand(404, error("ResourceNotFound", "gone")), Ok(Standing::Gone));
+        assert_eq!(stand(500, error("InternalServerError", "x")), Err("InternalServerError: x".into()));
+        // Removing one that is gone is done; another error is said.
+        let del = |status: u16, v: serde_json::Value| futures::executor::block_on(delete(&fake(move |_, _, _| (status, v.clone())), "t", "s", "g", "m"));
+        assert_eq!((del(202, serde_json::json!({})), del(404, error("NotFound", "x"))), (Ok(()), Ok(())));
+        assert_eq!(del(409, error("Conflict", "busy")), Err("Conflict: busy".into()));
+    }
+
+    #[test]
+    fn a_token_is_microsoft_entras_for_the_identity_or_what_it_said() {
+        let entra = fake(|_, url, body| {
+            assert!(url.ends_with("/tenant1/oauth2/v2.0/token") && body.contains("client_assertion=signed") && body.contains("client_id=client1"));
+            (200, serde_json::json!({ "access_token": "arm-token", "expires_in": 3599 }))
+        });
+        assert_eq!(futures::executor::block_on(token(&entra, "tenant1", "client1", "signed", 1_000)), Ok(Token { access_token: "arm-token".into(), expires_at_ms: 1_000 + 3_599_000 }));
+        let refused = fake(|_, _, _| (400, serde_json::json!({ "error": "invalid_client", "error_description": "AADSTS70021: No matching federated identity record found.\r\nTrace ID: x" })));
+        assert_eq!(futures::executor::block_on(token(&refused, "t", "c", "a", 0)), Err("invalid_client: AADSTS70021: No matching federated identity record found.".into()));
+        let odd = fake(|_, _, _| (500, serde_json::Value::Null));
+        assert_eq!(futures::executor::block_on(token(&odd, "t", "c", "a", 0)), Err("HTTP 500: ".into()));
+    }
+
+    #[test]
+    fn prices_are_linux_ones_spot_or_on_demand_as_azure_lists_them() {
+        let list = serde_json::json!({ "Items": [
+            { "armSkuName": "Standard_D2ds_v7", "skuName": "Standard_D2ds_v7", "productName": "Virtual Machines Ddsv7-series Linux", "retailPrice": 0.204 },
+            { "armSkuName": "Standard_D2ds_v7", "skuName": "Standard_D2ds_v7 Spot", "productName": "Virtual Machines Ddsv7-series Linux", "retailPrice": 0.037699 },
+            { "armSkuName": "Standard_D2ds_v7", "skuName": "Standard_D2ds_v7 Spot", "productName": "Virtual Machines Ddsv7-series Windows", "retailPrice": 0.054701 },
+            { "armSkuName": "Standard_D2ads_v6", "skuName": "D2ads v6 Low Priority", "productName": "Virtual Machines Dadsv6 Series", "retailPrice": 0.0276 },
+            { "armSkuName": "Standard_D2ads_v6", "skuName": "D2ads v6 Spot", "productName": "Virtual Machines Dadsv6 Series", "retailPrice": 0.028042 },
+            { "armSkuName": "Standard_D2ads_v6", "skuName": "D2ads v6", "productName": "Virtual Machines Dadsv6 Series", "retailPrice": 0.0 },
+            { "skuName": "broken" } ] });
+        let azure = fake(move |_, url, _| { assert!(url.contains("armRegionName+eq+%27swedencentral%27") && url.contains("Standard_D2ads_v6")); (200, list.clone()) });
+        let sizes = ["Standard_D2ds_v7".to_string(), "Standard_D2ads_v6".to_string()];
+        let spot = futures::executor::block_on(prices(&azure, "swedencentral", &sizes, true)).unwrap();
+        assert_eq!((spot.get("Standard_D2ds_v7"), spot.get("Standard_D2ads_v6")), (Some(&0.037699), Some(&0.028042)));
+        let on_demand = futures::executor::block_on(prices(&azure, "swedencentral", &sizes, false)).unwrap();
+        assert_eq!((on_demand.get("Standard_D2ds_v7"), on_demand.get("Standard_D2ads_v6")), (Some(&0.204), None), "a price of nothing is none known");
+        assert!(futures::executor::block_on(prices(&azure, "swedencentral", &[], true)).unwrap().is_empty() && azure.1.borrow().len() == 2, "nothing asked for none");
+        assert_eq!(futures::executor::block_on(prices(&fake(|_, _, _| (503, serde_json::Value::Null)), "r", &sizes, true)), Err("Azure's price list: HTTP 503".into()));
+        // What is billed beside the machine: its address, and a managed disk when its own is too small.
+        assert_eq!(extras_usd_per_hour(60, true), PUBLIC_IPV4_USD_PER_HOUR);
+        assert!((extras_usd_per_hour(300, false) - (PUBLIC_IPV4_USD_PER_HOUR + 512.0 * 0.154 / 730.0)).abs() < 1e-12);
+        assert!((on_demand_usd_per_hour(4, 16) - 0.2232).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_machines_script_prepares_ubuntu_and_watches_for_azures_notice() {
+        let jit = crate::io::Work::GitHub { jit: "JIT".into() };
+        let script = runner_user_data(&jit, 60, Some("https://plane.example/interrupted?runner=r&t=tok")).unwrap();
+        let (prepare, watch, runner) = (script.find("useradd -m").unwrap(), script.find("scheduledevents").unwrap(), script.find("./run.sh --jitconfig JIT").unwrap());
+        assert!(prepare < watch && watch < runner, "{script}");
+        assert!(script.contains("'https://plane.example/interrupted?runner=r&t=tok'") && script.contains("pkill -INT -f Runner.Listener") && script.contains("\"EventType\" *: *\"Preempt\""));
+        // On-demand: nothing watches; GitLab's runner is stopped its own way; a failing runner is only prepared for.
+        assert!(!runner_user_data(&jit, 60, None).unwrap().contains("scheduledevents"));
+        let gitlab = runner_user_data(&crate::io::Work::GitLab { url: "https://gitlab.com".into(), token: "glrt-x".into() }, 60, Some("https://p/interrupted?gl=1&t=t")).unwrap();
+        assert!(gitlab.contains("pkill -TERM -f /tmp/gitlab-runner") && gitlab.contains("useradd -m"));
+        let fail = runner_user_data(&crate::io::Work::Fail { jit: "JIT".into(), why: "d2h5".into() }, 10, Some("https://p/x")).unwrap();
+        assert!(fail.contains("useradd -m") && !fail.contains("scheduledevents"));
+        assert_eq!(runner_user_data(&jit, 60, Some("http://p/x")).unwrap_err(), "invalid notice link");
+        assert_eq!(runner_user_data(&jit, 60, Some("https://p/x';rm -rf /")).unwrap_err(), "invalid notice link");
+        assert!(reclaim_said("Again.").contains("Azure is taking this spot machine back (thirty seconds’ notice). Again."));
+    }
 }

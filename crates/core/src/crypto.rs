@@ -122,6 +122,16 @@ impl RsaKeyStore {
         Ok(serde_json::json!({ "kty": "RSA", "use": "sig", "alg": "RS256", "kid": self.kid, "n": b64url(&key.n().to_bytes_be()), "e": b64url(&key.e().to_bytes_be()) }))
     }
 
+    /// The public key as OpenSSH writes one (`ssh-rsa AAAA…`): what Azure takes as a Linux machine's way in.
+    pub fn ssh_public(&self) -> Result<String> {
+        use rsa::traits::PublicKeyParts;
+        let key = rsa::RsaPrivateKey::from_pkcs1_pem(&self.pem).map_err(|e| e.to_string())?;
+        // (Each part with its length first; a number with a zero byte before it when its first bit is set, as SSH's mpint.)
+        let part = |bytes: &[u8]| [&(bytes.len() as u32).to_be_bytes()[..], bytes].concat();
+        let mpint = |bytes: Vec<u8>| part(&if bytes.first().is_some_and(|b| b & 0x80 != 0) { [&[0u8][..], &bytes].concat() } else { bytes });
+        Ok(format!("ssh-rsa {}", b64(&[part(b"ssh-rsa"), mpint(key.e().to_bytes_be()), mpint(key.n().to_bytes_be())].concat())))
+    }
+
     /// An RS256 JWT that names this key (`kid`), for whoever checks it against the served keys.
     pub fn jwt(&self, claims: &serde_json::Value) -> Result<String> {
         let key = rsa::RsaPrivateKey::from_pkcs1_pem(&self.pem).map_err(|e| e.to_string())?;

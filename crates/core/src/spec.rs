@@ -475,6 +475,40 @@ mod tests {
     }
 
     #[test]
+    fn a_region_of_azures_is_known_by_how_it_is_written_and_goes_with_azure_alone() {
+        let parse = |l: &str| Spec::parse(l, "superci").unwrap();
+        for ok in ["westeurope", "eastus", "eastus2", "ukwest", "germanywestcentral", "southafricanorth", "newzealandnorth"] { assert!(azure_region(ok) && !aws_region(ok) && region_cloud(ok) == "azure", "{ok}") }
+        // Lowercase letters, five at least, one digit after them at most, 24 in all at most; never an AWS region's name.
+        for bad in ["us-east-1", "west", "east2", "WestEurope", "west europe", "westus23", "west2us", "2westus", "", "abcdefghijklmnopqrstuvwxy", "westeurope-1"] { assert!(!azure_region(bad), "{bad}") }
+        assert!(azure_region("abcdefghijklmnopqrstuvwx") && azure_region("abcde") && azure_region("abcde1") && !azure_region("abcd1"));
+        assert_eq!((region_cloud("us-east-1"), region_cloud("westeurope"), region_cloud("virginia")), ("aws", "azure", "azure"));
+        let s = parse("superci/region=westeurope/cpu=8").unwrap();
+        assert_eq!((s.label("superci"), s.describe()), ("superci/cpu=8/region=westeurope".to_string(), "8 CPU, only in westeurope".to_string()));
+        assert_eq!(parse("superci/provider=azure/region=westeurope").unwrap().label("superci"), "superci/provider=azure/region=westeurope");
+        // Each cloud's regions with that cloud only, said by the cloud the region is of.
+        assert_eq!(parse("superci/region=westeurope/provider=aws").unwrap_err(), "region=westeurope is an Azure region, and the label says provider=aws (runs-on: superci/region=westeurope/provider=aws)");
+        assert_eq!(parse("superci/region=us-east-2/provider=azure").unwrap_err(), "region=us-east-2 is an AWS region, and the label says provider=azure (runs-on: superci/region=us-east-2/provider=azure)");
+        assert_eq!(parse("superci/region=EU").unwrap_err(), "region is an AWS region (us-east-1) or an Azure one (westeurope), not “eu” (runs-on: superci/region=eu)");
+        // The default machine's region comes along for its own cloud's labels, and for those that name no provider.
+        let default = Spec { region: Some("westeurope".into()), ..Default::default() };
+        assert_eq!((parse("superci").unwrap().or(&default).region, parse("superci/provider=azure").unwrap().or(&default).region, parse("superci/provider=aws").unwrap().or(&default).region), (Some("westeurope".into()), Some("westeurope".into()), None));
+        assert_eq!(parse("superci/provider=azure").unwrap().or(&Spec { region: Some("us-east-2".into()), ..Default::default() }).region, None);
+    }
+
+    #[test]
+    fn azure_runs_linux_on_x64_and_arm64_spot_or_on_demand() {
+        let spec = |label: &str| Spec::parse(label, "superci").unwrap().unwrap();
+        let azure = Capacity::azure();
+        assert_eq!(azure.fit(&spec("superci")), Ok(Size { cpu: 4, ram_gb: 8, disk_gb: 60, gpu: None }));
+        assert_eq!(azure.fit(&spec("superci/cpu=16/arch=arm64/spot=false/image=ubuntu26")), Ok(Size { cpu: 16, ram_gb: 64, disk_gb: 60, gpu: None }));
+        assert_eq!(azure.fit(&spec("superci/cpu=96/ram=672/disk=4095")), Ok(Size { cpu: 96, ram_gb: 672, disk_gb: 4095, gpu: None }));
+        assert_eq!((azure.refuses(&spec("superci/cpu=128")), azure.refuses(&spec("superci/ram=673")), azure.refuses(&spec("superci/disk=4096"))),
+            (Some("at most 96 CPU".into()), Some("at most 672 GB memory".into()), Some("at most 4095 GB disk".into())));
+        assert_eq!((azure.refuses(&spec("superci/os=windows")), azure.refuses(&spec("superci/gpu=any")), azure.refuses(&spec("superci/scratch=ramdisk")), azure.refuses(&spec("superci/family=m8a")), azure.refuses(&spec("superci/image=rust-ci"))),
+            (Some("Linux only".into()), Some("no GPUs".into()), Some("no RAM disk".into()), Some("no AWS machine families".into()), Some("no images of your own (image=rust-ci: Modal only)".into())));
+    }
+
+    #[test]
     fn the_ubuntu_follows_ubuntu_latest_unless_asked() {
         let parse = |l: &str| Spec::parse(l, "superci").unwrap();
         let (before, after) = (UBUNTU_26_FROM_MS - 1, UBUNTU_26_FROM_MS);
@@ -696,7 +730,7 @@ mod tests {
         let err = |label: &str| Spec::parse(label, "superci").unwrap().unwrap_err();
         for (label, said) in [
             ("superci/ram=0", "ram is GB of memory from 1 to 1536, not “0”"), ("superci/disk=16001", "disk is GB of disk from 1 to 16000, not “16001”"),
-            ("superci/os=bsd", "os is linux or windows or macos, not “bsd”"), ("superci/provider=gcp", "provider is aws or cloudflare or modal, not “gcp”"),
+            ("superci/os=bsd", "os is linux or windows or macos, not “bsd”"), ("superci/provider=gcp", "provider is aws or azure or cloudflare or modal, not “gcp”"),
             ("superci/gpu=v100", "gpu is any, or one of t4, l4, a10g, l40s, a100, h100, h200, b200, not “v100”"),
         ] {
             assert_eq!(err(label), format!("{said} (runs-on: {label})"));
