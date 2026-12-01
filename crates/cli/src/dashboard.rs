@@ -12075,6 +12075,33 @@ mod rest_tests {
         }
     }
 
+    /// Azure on the pages: Connect, then Add (in the subscription signed in to), then Added; once connected, its spot
+    /// and its on-demand machines are rows of the order, each said as what it is, with its regions.
+    #[test]
+    fn azure_is_connected_added_and_shown_in_the_order() {
+        let mut d = Dashboard::new();
+        let bare = seen_as(cf_plane("p2", NOWHERE), serde_json::json!({ "routing": {} }));
+        assert!(d.add_runners_page(Some(&bare)).contains(r#"action="/azure/signin""#) && !bare.order().iter().any(|p| p.cloud == "azure"));
+        d.azure = Some(azure::Session::for_test("t", "sub-0001", "tok"));
+        let add = d.add_runners_page(Some(&bare));
+        assert!(add.contains(r#"action="/runners/azure""#) && add.contains(r#"name="subscription" value="sub-0001""#) && plain(&add).contains("in the Azure subscription sub-0001"), "{add}");
+        assert_eq!(d.signed_in_as().as_deref(), Some("Azure subscription sub-0001"));
+        let connected = seen_as(cf_plane("p2", NOWHERE), serde_json::json!({ "routing": {}, "azure": { "connected": true, "region": "swedencentral", "regions": ["swedencentral", "germanywestcentral"] } }));
+        assert!(plain(&d.add_runners_page(Some(&connected))).contains("Added") && connected.azure_connected());
+        let order = connected.order();
+        assert_eq!(order.iter().map(|p| p.cloud.as_str()).collect::<Vec<_>>(), ["azure", AZURE_ON_DEMAND]);
+        assert_eq!(connected.pool_regions(&order[1]), ["swedencentral", "germanywestcentral"]);
+        assert_eq!((pool_text(&connected, &order[0]).1.as_str(), pool_text(&connected, &order[1]).1.as_str()), ("Azure spot", "Azure on-demand"));
+        assert!(pool_text(&connected, &order[0]).2.contains("Sweden Central") || pool_text(&connected, &order[0]).2.contains("swedencentral"));
+        assert!(provider_connected(&serde_json::json!({ "azure": { "connected": true } }), "azure") && !provider_connected(&serde_json::json!({}), "azure"));
+        assert!(pool_name_ok("azure", &Records::default()) && pool_name_ok(AZURE_ON_DEMAND, &Records::default()));
+        assert_eq!((cloud_name("azure"), cloud_name(AZURE_ON_DEMAND), pool_caps("azure")[0]["max_cpu"].as_u64()), ("Azure", "Azure on-demand", Some(96)));
+        // Kept with the other sign-ins (one given by name for a run is not).
+        assert!(d.kept().azure.is_some());
+        d.azure_given = true;
+        assert!(d.kept().azure.is_none());
+    }
+
     /// The forms of further runners, each stopping where it should; what each sign-in needs.
     #[test]
     fn further_runners_forms_stop_where_they_should() {

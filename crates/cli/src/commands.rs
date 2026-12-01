@@ -1318,11 +1318,12 @@ pub fn run(args: &Args, steps: &mut dyn FnMut(&str)) -> Result<Done> {
         ("runners", "create") => {
             let cloud = w(2);
             if !RUNNER_CLOUDS.contains(&cloud) { return usage("Say which: `superci runners create aws`, `azure`, `cloudflare` or `modal`.") }
+            if cloud == "azure" && args.get("region").is_none() { return usage("Say where its machines start: `superci runners create azure --region=swedencentral` (several: the first first, `--region=swedencentral,germanywestcentral`).") }
             let mut d = ready()?;
             let plane = in_use(&d)?;
             // Azure's machines, in the subscription signed in to (or the one named), in the regions named, in order.
             if cloud == "azure" {
-                let Some(regions) = args.get("region") else { return usage("Say where its machines start: `superci runners create azure --region=swedencentral` (several: the first first, `--region=swedencentral,germanywestcentral`).") };
+                let regions = args.get("region").unwrap_or_default();
                 let fields: Vec<(&str, String)> = [Some(field("region", regions)), args.get("subscription").map(|s| field("subscription", s))].into_iter().flatten().collect();
                 apply!(d, args, format!("let Azure run jobs for the control plane in use ({}), making its identity, role and networks in your Azure subscription", plane.place()), "/runners/azure", &fields);
                 return Ok(Done::said("azure runs jobs now (spot machines, and azure-on-demand after them)."))

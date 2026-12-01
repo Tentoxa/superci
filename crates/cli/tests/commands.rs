@@ -399,6 +399,7 @@ fn each_command_says_what_it_needs_and_what_it_would_do_and_changes_nothing() {
         (&["planes", "create", "gcp"], "Say where: `superci planes create aws --region=us-east-1`"),
         (&["planes", "create", "aws"], "Say where: --region=us-east-1"),
         (&["runners", "create", "gcp"], "Say which: `superci runners create aws`"),
+        (&["runners", "create", "azure"], "Say where its machines start: `superci runners create azure --region=swedencentral`"),
         (&["runners", "delete", "gcp"], "Say which: `superci runners delete aws --confirm`"),
         (&["jobs", "retrieve", "x1"], "Say which: `superci jobs retrieve ID`"),
         (&["login", "gcp"], "Say which: `superci login aws`"),
