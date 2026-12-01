@@ -219,3 +219,12 @@ fn secrets_named_tokens_timed_and_artifacts_numbered_hold() {
     assert!(id != 0 && id == superci_core::cache::artifact_id(&entry.clone()), "{id}");
     assert_eq!(id, u64::from_str_radix(&superci_core::crypto::sha256_hex(b"entry-0123")[..12], 16).unwrap());
 }
+
+#[test]
+fn azures_apis_go_to_a_stand_in_and_other_hosts_stay_as_they_are() {
+    use superci_core::io::stand_in_at;
+    for (url, to) in [("https://management.azure.com/subscriptions/s", "http://127.0.0.1:9/management.azure.com/subscriptions/s"), ("https://login.microsoftonline.com/t/oauth2/v2.0/token", "http://127.0.0.1:9/login.microsoftonline.com/t/oauth2/v2.0/token"),
+        ("https://prices.azure.com/api/retail/prices", "http://127.0.0.1:9/prices.azure.com/api/retail/prices"), ("https://example.azure.com/x", "https://example.azure.com/x")] {
+        assert_eq!(stand_in_at(url, "http://127.0.0.1:9/"), to);
+    }
+}

@@ -237,6 +237,25 @@ impl Http for FakeClouds {
             if body.contains("Action=DescribeSpotPriceHistory") && body.contains("AvailabilityZone=us-east-1b") { return xml("<spotPriceHistorySet><item><spotPrice>0.0650</spotPrice><timestamp>2026-09-01T00:00:00.000Z</timestamp></item></spotPriceHistorySet>"); }
             if body.contains("Action=DescribeSpotPriceHistory") { return xml("<spotPriceHistorySet><item><spotPrice>0.0710</spotPrice></item><item><spotPrice>0.0600</spotPrice></item></spotPriceHistorySet>"); }
         }
+        // Microsoft Entra: a token for the control plane's identity, for an assertion it signed.
+        if u == "https://login.microsoftonline.com/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee/oauth2/v2.0/token" { return Ok(Response::new(200, "application/json", serde_json::json!({ "access_token": "arm-token", "expires_in": 3599 }).to_string())) }
+        // Azure's price list: spot prices of two sizes in Sweden; none on-demand.
+        if u.starts_with("https://prices.azure.com/") {
+            let items = serde_json::json!([{ "armSkuName": "Standard_D4lds_v7", "skuName": "Standard_D4lds_v7 Spot", "productName": "Virtual Machines Dldsv7-series Linux", "retailPrice": 0.031 },
+                { "armSkuName": "Standard_D4alds_v7", "skuName": "Standard_D4alds_v7 Spot", "productName": "Virtual Machines Daldsv7-series Linux", "retailPrice": 0.042 }]);
+            return Ok(Response::new(200, "application/json", serde_json::json!({ "Items": items }).to_string()))
+        }
+        // Azure Resource Manager, with the identity's token: its resource group, and machines in it (job 31's spot
+        // machine refused for the subscription's spot vCPUs).
+        if let Some(path) = u.strip_prefix("https://management.azure.com/subscriptions/11111111-2222-3333-4444-555555555555/resourceGroups/superci-abc123def456") {
+            assert_eq!(r.header("authorization"), Some("Bearer arm-token"));
+            let arm = |status: u16, v: serde_json::Value| Ok(Response::new(status, "application/json", v.to_string()));
+            if path.starts_with("?api-version") { return arm(200, serde_json::json!({ "name": "superci-abc123def456" })) }
+            if r.method == "PUT" && path.contains("/virtualMachines/superci-31-") && body.contains("\"Spot\"") { return arm(409, serde_json::json!({ "error": { "code": "OperationNotAllowed", "message": "Operation could not be completed as it results in exceeding approved LowPriorityCores quota." } })) }
+            if r.method == "PUT" && path.contains("/virtualMachines/") { return arm(201, serde_json::json!({})) }
+            if r.method == "DELETE" && path.contains("/virtualMachines/") { return arm(202, serde_json::json!({})) }
+            if path.contains("/instanceView") { return arm(200, serde_json::json!({ "statuses": [{ "code": "ProvisioningState/succeeded" }, { "code": "PowerState/running" }] })) }
+        }
         // An account where no network of the control plane's own was made: AWS lists none.
         if u.starts_with("https://ec2.") && body.contains("Action=DescribeVpcs") { return xml("<DescribeVpcsResponse><vpcSet/></DescribeVpcsResponse>"); }
         Ok(Response::new(404, "text/plain", format!("unexpected {} {}", r.method, r.url)))
@@ -533,11 +552,14 @@ fn a_label_naming_a_region_starts_its_machine_there_alone() {
     assert_eq!(j["state"], "failed");
     let e = j["error"].as_str().unwrap();
     assert!(e.starts_with("nowhere to run") && e.contains("only in eu-west-1") && e.contains("AWS starts no machines in eu-west-1") && e.contains("Cloudflare is not AWS (region=eu-west-1)"), "{e}");
-    // A region and another provider do not go together; a region is AWS's.
+    // A region and another provider do not go together; a region is AWS's or Azure's, by how it is written.
     block_on(plane.handle(labelled("queued", 3, "acme/app", None, "superci/provider=cloudflare/region=us-east-2")));
     assert!(job(&store, 3)["error"].as_str().unwrap().contains("region=us-east-2 is an AWS region, and the label says provider=cloudflare"), "{}", job(&store, 3));
-    block_on(plane.handle(labelled("queued", 4, "acme/app", None, "superci/region=virginia")));
-    assert!(job(&store, 4)["error"].as_str().unwrap().contains("region is an AWS region (us-east-1), not “virginia”"), "{}", job(&store, 4));
+    block_on(plane.handle(labelled("queued", 4, "acme/app", None, "superci/region=us-virginia")));
+    assert!(job(&store, 4)["error"].as_str().unwrap().contains("region is an AWS region (us-east-1) or an Azure one (westeurope), not “us-virginia”"), "{}", job(&store, 4));
+    // One written as Azure's, with no Azure runner here: no provider here starts machines there.
+    block_on(plane.handle(labelled("queued", 5, "acme/app", None, "superci/region=virginia")));
+    assert!(job(&store, 5)["error"].as_str().unwrap().contains("Cloudflare is not Azure (region=virginia); AWS starts no machines in virginia"), "{}", job(&store, 5));
 }
 
 /// The fake clouds, where the arm64 runner image is not published in Stockholm, and the account has its own copy there
@@ -8597,6 +8619,94 @@ fn a_failing_runner_that_takes_a_job_waiting_for_room_fails_it_and_its_own_job_g
 
 /// A test of this file run under the sweep: its name, and itself.
 type Swept = (&'static str, fn());
+/// Azure connected from the dashboard, with the identity it made there: the control plane signs what Microsoft Entra
+/// exchanges with its RSA key (served beside its first key), and starts jobs' machines in the subscription's resource
+/// group of its own: spot ones, the least costly size first; on-demand ones for a label that asks, or once spot is
+/// refused. A machine ends with its job, and a spot one Azure takes back is said with the job.
+#[test]
+fn azure_connects_with_its_identity_and_runs_jobs_on_spot_then_on_demand_machines() {
+    let (store, clouds, wakes, cache) = (Mem::default(), FakeClouds::default(), Wakes::default(), Cache::default());
+    let mut config = Config::new(PLANE_ID.into());
+    config.app = Some(app());
+    config.device_keys = vec![(u64::MAX, "dashboard-session-key-1".into())];
+    let plane = ControlPlane { store: &store, http: &clouds, clock: &FixedClock, timer: &wakes, config: &config, cache: &cache, containers: None };
+    let key = |r: Request| r.with_header("authorization", "Bearer dashboard-session-key-1");
+    let post = |path: &str, body: serde_json::Value| block_on(plane.handle(key(Request::new("POST", &format!("{PLANE_URL}{path}")).with_body(body.to_string()))));
+    let ssh = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQC7";
+    let connection = |region: &str| serde_json::json!({ "tenantId": "00000000-0000-0000-0000-00000000000a", "subscriptionId": "sub-0001", "clientId": "00000000-0000-0000-0000-00000000000c", "region": region, "sshKey": ssh });
+    // Refused: what is no id, no Azure region, no key; and without the dashboard's key, nothing here.
+    let mut bad_key = connection("swedencentral");
+    bad_key["sshKey"] = "AAAA".into();
+    for body in [connection("us-east-1"), bad_key, connection("swedencentral")] { assert_eq!(post("/azure/accounts", body.clone()).status, 400, "{body}") }
+    assert_eq!(block_on(plane.handle(Request::new("POST", &format!("{PLANE_URL}/azure/accounts")).with_body(connection("swedencentral").to_string()))).status, 404);
+    // Ids as Azure writes them. Not connected while Entra does not exchange its token (another tenant's identity);
+    // connected once it does and the identity reads its group, as the dashboard asks it to check.
+    let mut good = connection("swedencentral");
+    (good["tenantId"], good["subscriptionId"], good["clientId"]) = ("aaaaaaaa-bbbb-cccc-dddd-000000000000".into(), "11111111-2222-3333-4444-555555555555".into(), "99999999-8888-7777-6666-555555555555".into());
+    let refused = json(&post("/azure/accounts", good.clone()));
+    assert_eq!((refused["connected"].as_bool(), refused["error"].as_str().is_some()), (Some(false), true), "{refused}");
+    assert_eq!(json(&block_on(plane.handle(get("/health"))))["runners"], false);
+    good["tenantId"] = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".into();
+    assert_eq!(json(&post("/azure/accounts", good)), serde_json::json!({ "connected": true, "error": null }));
+    assert_eq!(json(&block_on(plane.handle(get("/health"))))["runners"], true);
+    let status = json(&block_on(plane.handle(key(get("/status")))));
+    assert_eq!((status["azure"]["subscription_id"].as_str(), status["azure_runners"].as_bool()), (Some("11111111-2222-3333-4444-555555555555"), Some(true)));
+
+    // A job: a spot machine, the least costly size first, in the control plane's own group and network.
+    block_on(plane.handle(job_event("queued", 30, "acme/app", None)));
+    let j = job(&store, 30);
+    assert_eq!((j["cloud"].as_str(), j["state"].as_str(), j["machine_type"].as_str(), j["region"].as_str(), j["on_demand"].as_bool()), (Some("azure"), Some("launched"), Some("Standard_D4lds_v7"), Some("swedencentral"), None), "{j}");
+    assert!((j["usd_per_hour"].as_f64().unwrap() - (0.031 + superci_core::azure::PUBLIC_IPV4_USD_PER_HOUR)).abs() < 1e-9, "{j}");
+    let calls = clouds.calls.borrow().clone();
+    let exchange = calls.iter().find(|c| c.1.contains("login.microsoftonline.com")).expect("a token from Entra").2.clone();
+    let assertion = url::form_urlencoded::parse(exchange.as_bytes()).find(|(k, _)| k == "client_assertion").unwrap().1.to_string();
+    let part = |i: usize| serde_json::from_slice::<serde_json::Value>(&URL_SAFE_NO_PAD.decode(assertion.split('.').nth(i).unwrap()).unwrap()).unwrap();
+    assert_eq!((part(0)["alg"].as_str(), part(1)["iss"].as_str(), part(1)["sub"].as_str(), part(1)["aud"].as_str()), (Some("RS256"), Some(PLANE_URL), Some("plane:abc123def456"), Some("api://AzureADTokenExchange")));
+    // Its key is served beside the first, so that Entra can check what it signed.
+    let keys = json(&block_on(plane.handle(get("/.well-known/jwks.json"))));
+    assert_eq!(keys["keys"].as_array().unwrap().iter().map(|k| k["kty"].as_str().unwrap()).collect::<Vec<_>>(), ["EC", "RSA"]);
+    let made = calls.iter().find(|c| c.0 == "PUT" && c.1.contains("/virtualMachines/")).unwrap();
+    assert!(made.1.contains(&format!("/virtualMachines/{}", j["machine_id"].as_str().unwrap())) && j["machine_id"].as_str().unwrap().starts_with("superci-30-"));
+    let vm: serde_json::Value = serde_json::from_str(&made.2).unwrap();
+    assert_eq!((vm["properties"]["priority"].as_str(), vm["tags"]["superci-plane"].as_str(), vm["location"].as_str()), (Some("Spot"), Some(PLANE_ID), Some("swedencentral")));
+    let script = String::from_utf8(STANDARD.decode(vm["properties"]["osProfile"]["customData"].as_str().unwrap()).unwrap()).unwrap();
+    assert!(script.contains("./run.sh --jitconfig JITCONFIG+/=") && script.contains("scheduledevents") && script.contains(&format!("{PLANE_URL}/interrupted?runner=superci-{PLANE_ID}-30&t=")), "{script}");
+    // Azure takes it back: said in the job's log as Azure's, and its size asked last for a while.
+    let notice = j["notice"].as_str().unwrap();
+    let runner = format!("superci-{PLANE_ID}-30");
+    block_on(plane.handle(job_event("in_progress", 30, "acme/app", Some(&runner))));
+    let said = block_on(plane.handle(Request::new("POST", &format!("{PLANE_URL}/interrupted?runner={runner}&t={notice}"))));
+    assert!(said.body_text().contains("Azure is taking this spot machine back"), "{}", said.body_text());
+    assert!(store.0.borrow().keys().any(|k| k == "azure:pool:swedencentral:Standard_D4lds_v7:any"), "{:?}", store.0.borrow().keys().collect::<Vec<_>>());
+    // Its job over: the machine removed, and the job run again off spot machines once its run has finished.
+    clouds.calls.borrow_mut().clear();
+    block_on(plane.handle(job_event("completed", 30, "acme/app", Some(&runner))));
+    assert!(clouds.calls.borrow().iter().any(|c| c.0 == "DELETE" && c.1.contains(j["machine_id"].as_str().unwrap())));
+    assert!(job(&store, 30)["error"].as_str().unwrap().starts_with("Azure took back its spot machine; SuperCI runs the job again by itself, off spot machines"), "{}", job(&store, 30));
+
+    // A label that asks for no spot machine: on-demand (no priority asked for), priced at its estimate (no list price known).
+    clouds.calls.borrow_mut().clear();
+    block_on(plane.handle(labelled("queued", 32, "acme/app", None, "superci/spot=false/cpu=2")));
+    let od = job(&store, 32);
+    assert_eq!((od["cloud"].as_str(), od["on_demand"].as_bool(), od["machine_type"].as_str()), (Some("azure"), Some(true), Some("Standard_D2ads_v7")), "{od}");
+    let vm: serde_json::Value = serde_json::from_str(&clouds.calls.borrow().iter().find(|c| c.0 == "PUT").unwrap().2).unwrap();
+    assert!(vm["properties"].get("priority").is_none() && !String::from_utf8(STANDARD.decode(vm["properties"]["osProfile"]["customData"].as_str().unwrap()).unwrap()).unwrap().contains("scheduledevents"));
+    // Spot refused for the subscription's spot vCPUs: the region is not asked for another size, and the job goes on
+    // down the order to Azure's on-demand machines.
+    clouds.calls.borrow_mut().clear();
+    block_on(plane.handle(job_event("queued", 31, "acme/app", None)));
+    let next = job(&store, 31);
+    assert_eq!((next["cloud"].as_str(), next["on_demand"].as_bool(), next["state"].as_str()), (Some("azure"), Some(true), Some("launched")), "{next}");
+    assert_eq!(clouds.calls.borrow().iter().filter(|c| c.0 == "PUT" && c.2.contains("\"Spot\"")).count(), 1, "one size asked of a region at its spot limit");
+    assert!(next["spot_refused"].as_str().unwrap_or_default().contains("swedencentral: QuotaExceeded"), "{next}");
+    // A region that is not this subscription's: nowhere to run, said.
+    block_on(plane.handle(labelled("queued", 33, "acme/app", None, "superci/region=westeurope")));
+    assert!(job(&store, 33)["error"].as_str().unwrap().contains("Azure starts no machines in westeurope"), "{}", job(&store, 33));
+    // Forgotten: no job goes there.
+    assert_eq!(json(&post("/azure/forget", serde_json::json!({}))), serde_json::json!({ "azure": false }));
+    assert_eq!(json(&block_on(plane.handle(get("/health"))))["runners"], false);
+}
+
 macro_rules! tests { ($($t:ident),* $(,)?) => { &[$((stringify!($t), $t as fn())),*] } }
 
 /// Every other test of this file, as written, run again for each call to a fake cloud and each store operation it
@@ -8609,6 +8719,7 @@ macro_rules! tests { ($($t:ident),* $(,)?) => { &[$((stringify!($t), $t as fn())
 fn every_test_here_holds_with_each_call_and_store_operation_failing() {
     let tests: &[Swept] = tests![
         online_only_public_documents_and_a_yes_no_health,
+        azure_connects_with_its_identity_and_runs_jobs_on_spot_then_on_demand_machines,
         a_further_modal_runner_takes_jobs_under_its_own_word_limits_and_account,
         a_provider_in_the_order_that_is_not_connected_is_said,
         bills_are_kept_as_a_computer_read_them_and_said_for_this_month,

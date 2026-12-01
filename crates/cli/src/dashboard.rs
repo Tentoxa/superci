@@ -5224,7 +5224,13 @@ mark();load()})();</script>"#;
             }
             _ => "Spot machines, one per job, in your AWS account.".to_string(),
         };
-        let rows = format!("{}{further_cf}{}{further_aws}{}{further}{}", provider_row("cloudflare", containers, &cloudflare), provider_row_html("aws", &aws_what, &aws),
+        // Azure: spot machines in the subscription signed in to, in the regions named (the first first), on-demand
+        // ones after them; its identity, role and networks made there with one click.
+        let azure = if v.azure_connected() { pill("good", "Added") } else if let Some(a) = &self.azure {
+            format!(r#"<form method="post" action="/runners/azure" class="row-form"><input type="hidden" name="subscription" value="{}"><input name="region" value="swedencentral" aria-label="Azure regions" placeholder="swedencentral,germanywestcentral" size="22"><button class="button primary sm">Add</button></form>"#, esc(&a.subscription_id))
+        } else { connect_action("azure") };
+        let azure_what = match &self.azure { Some(a) if !v.azure_connected() => format!("Spot machines, one per job, in the Azure subscription {}: in the regions you name, the first first; on-demand ones when none has spot room.", a.subscription_id), _ => "Spot machines, one per job, in your Azure subscription; on-demand ones when spot has no room.".into() };
+        let rows = format!("{}{further_cf}{}{further_aws}{}{}{further}{}", provider_row("cloudflare", containers, &cloudflare), provider_row_html("aws", &aws_what, &aws), provider_row("azure", &azure_what, &azure),
             provider_row("modal", &match modal_where { Some(w) => format!("Sandboxes, one per job, in the Modal workspace {w}. The first add builds a small image."), None => "Sandboxes, one per job, in your Modal workspace. The first add builds a small image.".to_string() }, &modal), more_clouds(&RUNNERS_SOON));
         format!(r#"<div class="bar"><h1 class="page-title">Add a provider</h1><a class="chip" href="/?p=runners">Back to runners</a></div><p class="note" style="margin-bottom:22px">Where runners come from: each provider starts a fresh one for every job. Add one or more.</p><div class="picks page">{rows}</div>"#)
     }
@@ -6398,8 +6404,8 @@ const PLANE_SOON: [(&str, &str); 9] = [
 ];
 
 /// Where runners can come from, beyond the available ones.
-const RUNNERS_SOON: [(&str, &str); 10] = [
-    ("machine", "Your own Mac or Linux machine, a clean VM per job."), ("googlecloud", "Compute Engine spot VMs, one per job."), ("azure", "Spot virtual machines, one per job."), ("hetzner", "Cloud servers by the hour, one per job."),
+const RUNNERS_SOON: [(&str, &str); 9] = [
+    ("machine", "Your own Mac or Linux machine, a clean VM per job."), ("googlecloud", "Compute Engine spot VMs, one per job."), ("hetzner", "Cloud servers by the hour, one per job."),
     ("digitalocean", "Droplets, one per job."), ("flydotio", "Fly Machines, one per job."), ("scaleway", "Instances, one per job."), ("vultr", "Cloud compute, one per job."),
     ("akamai", "Linode instances, one per job."), ("kubernetes", "Pods in your own cluster, one per job."),
 ];
@@ -6520,7 +6526,7 @@ fn section_title(section: &str) -> &'static str { SECTION_TITLES.iter().find(|(k
 
 
 /// Each place a job can run, as the dashboard names it.
-const CLOUD_NAMES: [(&str, &str); 6] = [("aws", "AWS"), (AWS_ON_DEMAND, "AWS on-demand"), ("cloudflare", "Cloudflare"), ("modal", "Modal"), (MODAL_FUNCTIONS, "Modal Functions"), ("machine", "Your computer")];
+const CLOUD_NAMES: [(&str, &str); 8] = [("aws", "AWS"), (AWS_ON_DEMAND, "AWS on-demand"), ("azure", "Azure"), (AZURE_ON_DEMAND, "Azure on-demand"), ("cloudflare", "Cloudflare"), ("modal", "Modal"), (MODAL_FUNCTIONS, "Modal Functions"), ("machine", "Your computer")];
 
 fn cloud_name(cloud: &str) -> &str { named(&CLOUD_NAMES, cloud) }
 
@@ -6623,7 +6629,7 @@ fetch('/routing'+(qs?'?'+qs:''),{method:'POST',body:body,credentials:'same-origi
 
 /// A pool's name in the order: a cloud.
 fn pool_name_ok(name: &str, records: &Records) -> bool {
-    ["aws", AWS_ON_DEMAND, "cloudflare", "modal", MODAL_FUNCTIONS].contains(&name) || records.runners.iter().any(|r| r.name == name && !r.gone)
+    ["aws", AWS_ON_DEMAND, "azure", AZURE_ON_DEMAND, "cloudflare", "modal", MODAL_FUNCTIONS].contains(&name) || records.runners.iter().any(|r| r.name == name && !r.gone)
 }
 
 /// The workspace a Modal launcher's address is in.
@@ -6721,6 +6727,8 @@ fn pool_text(v: &PlaneView, pool: &Pool) -> (String, String, String) {
     let (name, what) = match pool.cloud.as_str() {
         "aws" => ("AWS spot".to_string(), format!("Spot machines of any size · x64, arm64{}", at(pool))),
         AWS_ON_DEMAND => ("AWS on-demand".to_string(), on_demand(pool)),
+        "azure" => ("Azure spot".to_string(), format!("Spot virtual machines up to 96 CPU · x64, arm64{}", at(pool))),
+        AZURE_ON_DEMAND => ("Azure on-demand".to_string(), format!("On-demand virtual machines up to 96 CPU, never taken back{} · x64, arm64{}", if pool.asked_only { ", for the jobs that ask for one (spot=false)" } else { "" }, at(pool))),
         "cloudflare" => (cloud_name("cloudflare").to_string(), "Containers sized per job · up to 4 CPU, 12 GB, x64".into()),
         "modal" => (cloud_name("modal").to_string(), "Sandboxes · up to 64 CPU, x64".into()),
         c if v.records().modal_function(c) => (if c == MODAL_FUNCTIONS { cloud_name(c).to_string() } else { c.to_string() }, "Preemptible, at a third of a sandbox's price: a job Modal preempts runs again, down the order · up to 64 CPU, x64".into()),
@@ -6752,6 +6760,7 @@ fn spot_avoided(v: &PlaneView, account: &str) -> String {
 fn pool_caps(pool: &str) -> serde_json::Value {
     match pool {
         "aws" => serde_json::json!([Capacity::aws()]),
+        "azure" => serde_json::json!([Capacity::azure()]),
         "cloudflare" => serde_json::json!([Capacity::cloudflare()]),
         "modal" => serde_json::json!([Capacity::modal()]),
         _ => serde_json::json!([]),
