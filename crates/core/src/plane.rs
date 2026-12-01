@@ -4839,7 +4839,7 @@ impl<'a> ControlPlane<'a> {
                         let group = azure::group_name(&self.config.plane_id);
                         let tags = vec![("Name".to_string(), machine_name_in_aws(self.config.name(), &job.repo, job.job_id)), ("superci-plane".into(), self.config.plane_id.clone()), ("superci-job".into(), job.job_id.to_string())];
                         // A spot machine in the first region that has one, else an on-demand one, as on AWS. (Its
-                        // machine turns itself off after its job, and the hour's upkeep removes it: see `azure_upkeep`.)
+                        // machine turns itself off after its job, and the next sweep's upkeep removes it: see `azure_upkeep`.)
                         let on_demand = !self.config.routing.pool(AZURE_ON_DEMAND).is_some_and(|p| p.off);
                         let (mut started, mut regions): (Result<()>, _) = (Err("no Azure region".into()), a.regions().into_iter());
                         loop {
@@ -6151,8 +6151,6 @@ impl<'a> ControlPlane<'a> {
             let _ = self.store.expire(now).await;
         }
         let plane_url = get_json::<String>(self.store, "plane_url").await?.unwrap_or_default();
-        // The machines in Azure that no job has any more, at every sweep (see `azure_upkeep`).
-        self.azure_upkeep(&plane_url, now).await;
         let (mut active, mut waiting) = (0, 0);
         // The jobs still cared for, once the indexes are built from the jobs kept before them (a batch at a time).
         let _ = self.reindex(150).await;
@@ -6455,6 +6453,9 @@ impl<'a> ControlPlane<'a> {
             if let Some(j) = get_json::<Job>(self.store, &format!("job:{}", k.trim_start_matches("keeping:"))).await.ok().flatten() { self.stop_machine(&plane_url, &j).await; }
             let _ = self.store.delete(&k).await;
         }
+        // The machines in Azure that no job has any more, at every sweep (see `azure_upkeep`): after the jobs, so a
+        // slow answer from Azure holds up none of them.
+        self.azure_upkeep(&plane_url, now).await;
         self.redeliver_failed().await;
         self.untold_gitlab(&plane_url, now).await;
         let moved_lately = self.untold(&plane_url, now).await;
