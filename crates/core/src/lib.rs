@@ -3,6 +3,7 @@
 //! on machines in connected clouds. Runtimes provide HTTP, storage, time and a timer (`io`); everything else is here.
 #![recursion_limit = "256"]
 pub mod aws;
+pub mod azure;
 pub mod cache;
 pub mod crypto;
 pub mod docker;

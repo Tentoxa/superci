@@ -90,6 +90,46 @@ pub fn rs256_jwt(claims: &serde_json::Value, pem: &str) -> Result<String> {
     Ok(format!("{unsigned}.{}", b64url(&sig)))
 }
 
+/// A new 2048-bit RSA key. (Made from the system's randomness, of a size RSA takes: it never fails.)
+fn new_rsa_key() -> rsa::RsaPrivateKey { rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).expect("a 2048-bit RSA key") }
+
+/// The control plane's second identity-provider key (RSA, 2048 bits): Microsoft Entra exchanges only tokens signed
+/// with RSA (it refuses ES256), so the ones Azure is asked to trust are signed with this. Its private half is kept in
+/// the control plane (PKCS#1, PEM); the public JWK is served beside the first key's.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+pub struct RsaKeyStore {
+    pub pem: String,
+    pub kid: String,
+}
+
+impl RsaKeyStore {
+    /// A new key. In a debug build one made once and kept: making one takes from a fraction of a second to several,
+    /// and the tests make a control plane's hundreds of times.
+    pub fn generate() -> Self {
+        use rsa::pkcs1::EncodeRsaPrivateKey;
+        use rsa::traits::PublicKeyParts;
+        #[cfg(debug_assertions)]
+        let key = { static KEY: std::sync::LazyLock<rsa::RsaPrivateKey> = std::sync::LazyLock::new(new_rsa_key); KEY.clone() };
+        #[cfg(not(debug_assertions))]
+        let key = new_rsa_key();
+        RsaKeyStore { pem: key.to_pkcs1_pem(rsa::pkcs1::LineEnding::LF).expect("an RSA key in PEM").to_string(), kid: sha256_hex(&key.n().to_bytes_be())[..16].to_string() }
+    }
+
+    /// The public key as a JWK (served at /.well-known/jwks.json).
+    pub fn public_jwk(&self) -> Result<serde_json::Value> {
+        use rsa::traits::PublicKeyParts;
+        let key = rsa::RsaPrivateKey::from_pkcs1_pem(&self.pem).map_err(|e| e.to_string())?;
+        Ok(serde_json::json!({ "kty": "RSA", "use": "sig", "alg": "RS256", "kid": self.kid, "n": b64url(&key.n().to_bytes_be()), "e": b64url(&key.e().to_bytes_be()) }))
+    }
+
+    /// An RS256 JWT that names this key (`kid`), for whoever checks it against the served keys.
+    pub fn jwt(&self, claims: &serde_json::Value) -> Result<String> {
+        let key = rsa::RsaPrivateKey::from_pkcs1_pem(&self.pem).map_err(|e| e.to_string())?;
+        let unsigned = jwt_parts(&serde_json::json!({ "alg": "RS256", "typ": "JWT", "kid": self.kid }), claims);
+        Ok(format!("{unsigned}.{}", b64url(&rsa::pkcs1v15::SigningKey::<Sha256>::new(key).sign(unsigned.as_bytes()).to_vec())))
+    }
+}
+
 /// The control plane's identity-provider key (P-256): the private scalar is stored in the control plane, the public JWK is served.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct SigningKeyStore {

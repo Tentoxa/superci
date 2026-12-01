@@ -22,7 +22,7 @@ pub struct Spec {
     #[serde(default, skip_serializing_if = "Option::is_none")] pub image: Option<String>,
     /// One GPU: by name (one of `GPUS`), or "any" (each place's least costly).
     #[serde(default, skip_serializing_if = "Option::is_none")] pub gpu: Option<String>,
-    /// Only this provider ("aws", "cloudflare", "modal"): `provider=aws`.
+    /// Only this provider ("aws", "azure", "cloudflare", "modal"): `provider=aws`.
     #[serde(default, skip_serializing_if = "Option::is_none")] pub cloud: Option<String>,
     /// Whether it may run on a spot machine (one its cloud can take back): unset or `true`, it may; `false`, never
     /// (`spot=false`: a deploy, a job that must not be run twice). A label's `spot=true` undoes a default of `false`.
@@ -41,8 +41,9 @@ pub struct Spec {
     /// Only these AWS machine families, when a label names any (`family=m8a`, `family=m8a+r8a`): for a job that
     /// must have a certain kind of machine (the newest, say) and would sooner pay or wait than take another.
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub families: Vec<String>,
-    /// Only this AWS region (`region=us-east-1`): for a job that must start where its network is (a NAT gateway, a
-    /// peered VPC in one region). AWS's runners that start machines there; others pass it on down the order.
+    /// Only this region of AWS's or Azure's (`region=us-east-1`, `region=westeurope`): for a job that must start
+    /// where its network is (a NAT gateway, a peered network in one region). That cloud's runners that start
+    /// machines there; others pass it on down the order.
     #[serde(default, skip_serializing_if = "Option::is_none")] pub region: Option<String>,
 }
 
@@ -55,6 +56,19 @@ pub fn aws_region(name: &str) -> bool {
     (3..=4).contains(&parts.len()) && parts[0].len() == 2 && parts[..parts.len() - 1].iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_lowercase()))
         && parts[parts.len() - 1].len() <= 2 && parts[parts.len() - 1].bytes().all(|b| b.is_ascii_digit()) && !parts[parts.len() - 1].is_empty()
 }
+
+/// Whether a word is an Azure region's name, as Azure writes them in its addresses: `westeurope`, `eastus2`,
+/// `germanywestcentral`. Lowercase letters with digits after them at most, and no dash: never an AWS region's.
+pub fn azure_region(name: &str) -> bool {
+    let letters = name.trim_end_matches(|c: char| c.is_ascii_digit());
+    (5..=24).contains(&name.len()) && letters.len() >= 5 && name.len() - letters.len() <= 1 && letters.bytes().all(|b| b.is_ascii_lowercase())
+}
+
+/// The cloud a region is one of, by how its name is written (see `aws_region`, `azure_region`).
+pub fn region_cloud(region: &str) -> &'static str { if azure_region(region) { "azure" } else { "aws" } }
+
+/// AWS or Azure, as people write the cloud of a region.
+fn cloud_word(cloud: &str) -> &'static str { if cloud == "azure" { "Azure" } else { "AWS" } }
 
 /// The Ubuntu images a Linux machine can run.
 pub const UBUNTUS: [&str; 2] = ["ubuntu26", "ubuntu24"];
@@ -103,7 +117,7 @@ pub fn disk_speed(cpu: u32, disk_gb: u32, s: &Spec) -> (u32, u32) {
 }
 
 /// The clouds a label may name.
-pub const CLOUDS: [&str; 3] = ["aws", "cloudflare", "modal"];
+pub const CLOUDS: [&str; 4] = ["aws", "azure", "cloudflare", "modal"];
 
 /// The GPUs a label may name, least costly first.
 pub const GPUS: [&str; 8] = ["t4", "l4", "a10g", "l40s", "a100", "h100", "h200", "b200"];
@@ -179,7 +193,7 @@ impl Spec {
             }
             "scratch" => self.scratch = Some(one_of(&["ramdisk", "localdisk"])?),
             "provider" => self.cloud = Some(one_of(&CLOUDS)?),
-            "region" => self.region = Some(if aws_region(value) { value.to_string() } else { return Err(format!("region is an AWS region (us-east-1), not “{value}”")) }),
+            "region" => self.region = Some(if aws_region(value) || azure_region(value) { value.to_string() } else { return Err(format!("region is an AWS region (us-east-1) or an Azure one (westeurope), not “{value}”")) }),
             "spot" => self.spot = Some(one_of(&["true", "false"])? == "true"),
             "docker-cache" => self.docker_cache = Some(one_of(&["true", "false"])? == "true"),
             _ => return Err(format!("“{key}” is not a key a label has. {HOW}")),
@@ -195,7 +209,7 @@ impl Spec {
         if let (Some(i), true) = (&self.image, self.os() != "linux") { return Err(format!("image={i} is {} for Linux machines, and the label says os={}", if self.own_image().is_some() { "an image" } else { "an Ubuntu" }, self.os())) }
         if let (true, Some(i)) = (self.docker_cache.is_some(), self.image.as_deref().filter(|i| *i != "ubuntu26").filter(|_| self.os() == "linux")) { return Err(format!("the Docker image cache is on Ubuntu 26.04 machines (image=ubuntu26), and the label says image={i}")) }
         if self.docker_cache.is_some() && self.os() != "linux" { return Err(format!("the Docker image cache is on Ubuntu 26.04 machines (image=ubuntu26), and the label says os={}", self.os())) }
-        if let (Some(r), Some(c)) = (&self.region, self.cloud.as_deref().filter(|c| *c != "aws")) { return Err(format!("region={r} is an AWS region, and the label says provider={c}")) }
+        if let Some((r, c)) = self.region.as_ref().and_then(|r| Some((r, self.cloud.as_deref().filter(|c| *c != region_cloud(r))?))) { return Err(format!("region={r} is an {} region, and the label says provider={c}", cloud_word(region_cloud(r)))) }
         if !self.families.is_empty() && self.gpu.is_some() { return Err("a GPU's machine family follows the GPU: say gpu or family, not both".into()) }
         if self.scratch.as_deref() == Some("localdisk") { if let Some(f) = self.families.iter().find(|f| !local(f)) { return Err(format!("{f} machines have no local disk: name a family that has one (m8id, c8id, r8id; m8gd on arm64), or leave family out")) } }
         Ok(())
@@ -233,7 +247,7 @@ impl Spec {
             scratch: self.scratch.clone().or_else(|| default.scratch.clone()),
             families: if self.families.is_empty() { default.families.clone() } else { self.families.clone() },
             // (Not the default's region for a label that names another provider.)
-            region: self.region.clone().or_else(|| default.region.clone().filter(|_| self.cloud.as_deref().is_none_or(|c| c == "aws"))),
+            region: self.region.clone().or_else(|| default.region.clone().filter(|r| self.cloud.as_deref().is_none_or(|c| c == region_cloud(r)))),
         }
     }
 
@@ -346,6 +360,10 @@ impl Capacity {
     /// GPUs: NVIDIA T4 (g4dn), L4 (g6), A10G (g5), L40S (g6e), one per machine.
     pub fn aws() -> Self { Capacity { max_cpu: 192, max_ram_gb: 1536, max_disk_gb: 16_000, arch: vec!["x64".into(), "arm64".into()], os: vec!["linux".into(), "windows".into()], on_demand: true, images: vec!["ubuntu26".into(), "ubuntu24".into()], own_images: false,
         std_cpu: 4, std_ram_gb: 8, std_disk_gb: 60, ram_per_cpu: 4, min_ram_per_cpu: 0, gpus: ["t4", "l4", "a10g", "l40s"].map(String::from).to_vec(), scratch: true } }
+    /// Azure: virtual machines of the D and E series with a disk of their own (the job's disk is on it), x64 and arm64,
+    /// Linux, spot or on-demand; standard 4 CPU, 8 GB, 60 GB disk.
+    pub fn azure() -> Self { Capacity { max_cpu: 96, max_ram_gb: 672, max_disk_gb: 4095, arch: vec!["x64".into(), "arm64".into()], os: vec!["linux".into()], on_demand: true, images: vec!["ubuntu26".into(), "ubuntu24".into()], own_images: false,
+        std_cpu: 4, std_ram_gb: 8, std_disk_gb: 60, ram_per_cpu: 4, min_ram_per_cpu: 0, gpus: vec![], scratch: false } }
     /// Cloudflare containers, sized per job: 1 to 4 CPU, at least 3 GB per CPU, up to 12 GB and 20 GB disk, x64. CPU is
     /// billed only while used, so the standard machine is the largest: 4 CPU, 12 GB, 20 GB.
     pub fn cloudflare() -> Self { Capacity { max_cpu: 4, max_ram_gb: 12, max_disk_gb: 20, arch: vec!["x64".into()], os: vec!["linux".into()], on_demand: true, images: vec!["ubuntu24".into()], own_images: false,

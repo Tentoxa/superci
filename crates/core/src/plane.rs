@@ -13,8 +13,9 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::aws::{self, Credentials, Launch};
+use crate::azure;
 use crate::cache;
-use crate::crypto::{safe_eq, sha256_hex, verify_hub_signature, SigningKeyStore};
+use crate::crypto::{safe_eq, sha256_hex, verify_hub_signature, RsaKeyStore, SigningKeyStore};
 use crate::github::{self, App, Owner};
 use crate::gitlab::{self, GitLab};
 use crate::io::{before, done, Containers, get_json, put_json, Clock, Http, Request, Response, Result, Store, Timer, Work};
@@ -35,8 +36,8 @@ pub const KEEPING_MS: u64 = 5 * 60_000;
 
 pub fn job_minutes(set: Option<u32>, cloud: &str) -> u32 { set.unwrap_or(MAX_JOB_MINUTES).clamp(1, max_minutes(cloud)) }
 
-/// The longest a cloud lets a machine live, in minutes. AWS sets no limit, so there it is the longest GitHub lets a
-/// job run on a runner of your own (five days); Cloudflare keeps a container six hours at most; a Modal sandbox
+/// The longest a cloud lets a machine live, in minutes. AWS and Azure set no limit, so there it is the longest GitHub
+/// lets a job run on a runner of your own (five days); Cloudflare keeps a container six hours at most; a Modal sandbox
 /// lives a day at most. The longest a job may run (`Routing::max_minutes`, six hours unless set) is never more.
 pub fn max_minutes(cloud: &str) -> u32 {
     match cloud { "cloudflare" => 6 * 60, "modal" => 24 * 60, _ => 5 * 24 * 60 }
@@ -265,10 +266,21 @@ pub struct Cache {
     cache_ready: RefCell<HashMap<String, (bool, u64)>>,
     /// GitHub's keys for its jobs' tokens, and when they were fetched.
     github_keys: RefCell<Option<(serde_json::Value, u64)>>,
+    /// Each Azure identity's token for Azure Resource Manager, as last had (by its client id).
+    azure_tokens: RefCell<HashMap<String, azure::Token>>,
+    /// What a set of machine sizes costs an hour in an Azure region, spot or on-demand, and until when that is taken as current.
+    azure_prices: RefCell<HashMap<String, (HashMap<String, f64>, u64)>>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
 struct Identity { signing: SigningKeyStore }
+
+/// Where the control plane keeps its second signing key, made when Azure is first connected (see `RsaKeyStore`).
+const RSA_KEY: &str = "identity:rsa";
+
+/// The zone an Azure machine's spot pool is noted under (`pool_key`): Azure places a machine in any zone of its
+/// region, and its room and its price are the region's.
+const ANY_ZONE: &str = "any";
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct AwsConnection { pub account_id: String, pub region: String, pub role_arn: String, pub connected: bool, pub error: Option<String>,
@@ -281,9 +293,24 @@ impl AwsConnection {
     fn account(&self) -> &str { if self.name.is_empty() { "aws" } else { &self.name } }
 }
 
-/// Where an AWS account's notes are kept (what AWS said of it: its spot pools, its templates, whether it may ask for
-/// many pools at once): zones and rules are each account's own.
-fn aws_notes(account: &str) -> String { if account == "aws" { "aws:".to_string() } else { format!("aws:{account}:") } }
+/// An Azure subscription a control plane starts machines in, as the dashboard set it up there with its owner's
+/// sign-in: a resource group of the control plane's own (`azure::group_name`), in it a managed identity (`client_id`,
+/// of `tenant_id`) that trusts this control plane's tokens and may start and remove machines in that group alone, and
+/// a network in each of `regions` (none: `region` alone). `ssh_key`: the public key its machines are made with (Azure
+/// makes no Linux machine without one; nobody has its other half, and nothing reaches a machine).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct AzureConnection { pub tenant_id: String, pub subscription_id: String, pub client_id: String, pub region: String, pub ssh_key: String, pub connected: bool, pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub regions: Vec<String> }
+
+impl AzureConnection {
+    /// The regions its machines start in, in order.
+    fn regions(&self) -> Vec<String> { if self.regions.is_empty() { vec![self.region.clone()] } else { self.regions.clone() } }
+}
+
+/// Where a cloud account's notes are kept (what its cloud said of it: its spot pools, its templates, whether it may
+/// ask for many pools at once): zones and rules are each account's own. (AWS's first account, Azure's, then each
+/// further AWS account by its word.)
+fn aws_notes(account: &str) -> String { if account == "aws" || account == "azure" { format!("{account}:") } else { format!("aws:{account}:") } }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct Job {
@@ -716,14 +743,25 @@ const CANCEL_MS: u64 = 6 * 60_000;
 /// AWS account, or a launcher refusing the request (Modal: no GPUs without a payment method).
 fn refuses_alike(e: &str) -> bool { e.starts_with(NO_GPU_QUOTA) || e.contains(" launcher: 400 ") || e.starts_with("Modal refused: ") }
 
-/// How a try ends when AWS has no spot machine for a job and nothing else in the order can run it (followed by what
-/// each region said): the job waits, and is tried again, rather than failing.
-const WAIT_FOR_SPOT: &str = "waiting: AWS has no spot machine for it now, and nothing else in the order can run it (";
+/// How a try ends when no cloud asked has a spot machine for a job and nothing else in the order can run it (followed
+/// by what each region said): the job waits, and is tried again, rather than failing. `clouds`: those asked (AWS,
+/// Azure).
+fn wait_for_spot(clouds: &[&str]) -> String { format!("waiting: {}{WAITS_FOR_SPOT}nothing else in the order can run it (", have(clouds)) }
 
-/// How a try ends when every place AWS was asked refused for the account's own limits of running CPUs (followed by
+/// What every such wait says (see `wait_for_spot`, `wait_for_spot_at_limit`): how a try that ended in one is known.
+const WAITS_FOR_SPOT: &str = " no spot machine for it now, and ";
+
+/// Clouds as a sentence begins with them: "AWS has", "AWS and Azure have".
+fn have(clouds: &[&str]) -> String { format!("{} {}", clouds.join(" and "), if clouds.len() > 1 { "have" } else { "has" }) }
+
+/// Whose a cloud's limits of running CPUs are: an AWS account's, an Azure subscription's.
+fn limits_owner(provider: &str) -> &'static str { if provider == "azure" { "subscription" } else { "account" } }
+
+/// How a try ends when every place a cloud was asked refused for the account's own limits of running CPUs (followed by
 /// what each said): the job waits while machines of this control plane's own are using them, as it would for a place
 /// that is full; with none of its own running it is tried again and then fails, saying which limits to raise.
-const AT_LIMIT: &str = "at the AWS account's limits: ";
+/// `provider`: the cloud whose on-demand machine was refused last ("aws", "azure").
+fn at_limit_of(provider: &str) -> String { format!("at the {} {}'s limits: ", cloud_name(provider), limits_owner(provider)) }
 /// A job refused spot for the account's spot limit while SuperCI's own spot machines that just ended still count toward
 /// it (AWS counts a machine until it has shut down): asked again every 20 seconds, for this long, before the next
 /// place in the order (on-demand machines cost two to three times as much).
@@ -734,8 +772,11 @@ const SPOT_LIMIT_WAITING: &str = "waiting: your AWS spot limit is reached while 
 /// what each region said): it is asked on a spot machine again (see `Job::spot_again`).
 const BACK_ON_SPOT: &str = "back on spot: ";
 
-/// As `WAIT_FOR_SPOT`, when an on-demand machine was asked for too and refused only for the account's limit.
-const WAIT_FOR_SPOT_AT_LIMIT: &str = "waiting: AWS has no spot machine for it now, and your AWS account's on-demand limit does not let an on-demand one start (";
+/// As `wait_for_spot`, when an on-demand machine was asked for too and refused only for the account's limit
+/// (`provider`: the cloud that refused it).
+fn wait_for_spot_at_limit(clouds: &[&str], provider: &str) -> String {
+    format!("waiting: {}{WAITS_FOR_SPOT}your {} {}'s on-demand limit does not let an on-demand one start (", have(clouds), cloud_name(provider), limits_owner(provider))
+}
 
 /// What a job's machine is called in AWS's console (its Name tag): the CI's name, the repository and the job, so that
 /// a list of machines says whose each is. Nothing reads it: a machine is known by its `superci-plane` and
@@ -775,11 +816,14 @@ const NO_GPU_QUOTA: &str = "AWS lets this account run no GPU machines yet: ask A
 pub fn cloud_name(cloud: &str) -> &str { CLOUD_NAMES.iter().find(|(id, _)| *id == cloud).map_or(cloud, |(_, name)| *name) }
 
 /// Each cloud a job's machine can be in, as people read it.
-pub const CLOUD_NAMES: [(&str, &str); 5] = [("aws", "AWS"), (AWS_ON_DEMAND, "AWS on-demand"), ("cloudflare", "Cloudflare"), ("modal", "Modal"), (MODAL_FUNCTIONS, "Modal Functions")];
+pub const CLOUD_NAMES: [(&str, &str); 7] = [("aws", "AWS"), (AWS_ON_DEMAND, "AWS on-demand"), ("azure", "Azure"), (AZURE_ON_DEMAND, "Azure on-demand"), ("cloudflare", "Cloudflare"), ("modal", "Modal"), (MODAL_FUNCTIONS, "Modal Functions")];
 
 /// AWS's on-demand machines, as a place of their own in the order (`aws` there is its spot machines): when no region
 /// has a spot machine for a job, the job goes to the next place in the order that can run it, which may be this one.
 pub const AWS_ON_DEMAND: &str = "aws-on-demand";
+
+/// Azure's on-demand machines, as a place of their own in the order (`azure` there is its spot machines), as AWS's are.
+pub const AZURE_ON_DEMAND: &str = "azure-on-demand";
 
 /// Modal's preemptible Functions, as a place of their own in the order (`modal` there is its sandboxes): a third of a
 /// sandbox's price. Never in the order by itself: put there, jobs go as the order says, and a job Modal preempted goes
@@ -787,7 +831,9 @@ pub const AWS_ON_DEMAND: &str = "aws-on-demand";
 pub const MODAL_FUNCTIONS: &str = "modal-functions";
 
 /// The place in the order a job's machine counts toward (its limits and its spend).
-fn place_of(j: &Job) -> &str { if j.cloud == "aws" && j.on_demand { AWS_ON_DEMAND } else { &j.cloud } }
+fn place_of(j: &Job) -> &str {
+    match (j.cloud.as_str(), j.on_demand) { ("aws", true) => AWS_ON_DEMAND, ("azure", true) => AZURE_ON_DEMAND, _ => &j.cloud }
+}
 
 /// A launcher in another cloud: it starts one runner per request from this control plane, which it trusts the way
 /// AWS does, by this control plane's signed tokens (issuer = the control plane's URL, audience = the launcher's URL).
@@ -871,6 +917,12 @@ impl Records {
 
     /// Whether a runner is AWS's on-demand machines.
     pub fn aws_on_demand(&self, runner: &str) -> bool { runner == AWS_ON_DEMAND || self.runners.iter().any(|r| r.name == runner && r.on_demand) }
+
+    /// Whether a runner is a cloud's spot machines, which the cloud can take back: AWS's or Azure's.
+    pub fn spot(&self, runner: &str) -> bool { ["aws", "azure"].contains(&self.provider_of(runner)) && !self.on_demand(runner) }
+
+    /// Whether a runner is a cloud's on-demand machines: AWS's or Azure's.
+    pub fn on_demand(&self, runner: &str) -> bool { runner == AZURE_ON_DEMAND || self.aws_on_demand(runner) }
 
     /// Whether a runner is Modal's Functions.
     pub fn modal_function(&self, runner: &str) -> bool { runner == MODAL_FUNCTIONS || self.runners.iter().any(|r| r.name == runner && r.function) }
@@ -1061,9 +1113,9 @@ fn pool_of(key: &str) -> (String, String) {
     (parts.next().unwrap_or_default(), zone)
 }
 
-/// The cloud account one of the runners without a record spends in: AWS's on-demand machines are the same account's as
-/// its spot ones, and Modal's Functions as its sandboxes. (With the further ones known: `Records::account_of`.)
-pub fn account_of(cloud: &str) -> &str { match cloud { AWS_ON_DEMAND => "aws", MODAL_FUNCTIONS => "modal", _ => cloud } }
+/// The cloud account one of the runners without a record spends in: AWS's and Azure's on-demand machines are the same
+/// account's as their spot ones, and Modal's Functions as its sandboxes. (With the further ones known: `Records::account_of`.)
+pub fn account_of(cloud: &str) -> &str { match cloud { AWS_ON_DEMAND => "aws", AZURE_ON_DEMAND => "azure", MODAL_FUNCTIONS => "modal", _ => cloud } }
 
 /// A limit in dollars as it is said: whole dollars without cents ($200), another amount with them ($12.50).
 pub fn dollars(usd: f64) -> String { if usd.fract() == 0.0 { format!("${usd:.0}") } else { format!("${usd:.2}") } }
@@ -1130,7 +1182,7 @@ impl Routing {
     }
 }
 
-enum Runner { Aws(AwsConnection), Launcher(Launcher), Own }
+enum Runner { Aws(AwsConnection), Azure(AzureConnection), Launcher(Launcher), Own }
 
 /// Where a job goes: a place now, later (every place that could run it is full, over its limit or offline), or nowhere
 /// (no connected place can run its machine), each with why. A place comes with the machine it starts for the job.
@@ -1319,10 +1371,14 @@ fn modal_price(size: Size, function: bool) -> f64 {
     (if function { modal_function_usd_per_hour(size.cpu, size.ram_gb) } else { modal_usd_per_hour(size.cpu, size.ram_gb) }) + modal_gpu_usd_per_hour(size.gpu)
 }
 
-/// What a job's runner that was lost is said as, by its cloud: AWS took its spot machine back, or Modal preempted its
-/// Function; and what runs it again (`no_spot`: AWS's on-demand machines, Modal's sandboxes).
+/// What a job's runner that was lost is said as, by its cloud: AWS or Azure took its spot machine back, or Modal
+/// preempted its Function; and what runs it again (`no_spot`: an on-demand machine, Modal's sandboxes).
 fn lost_said(provider: &str) -> (&'static str, &'static str) {
-    if provider == "modal" { ("Modal preempted its Function", "further down the order") } else { ("AWS took back its spot machine", "off spot machines") }
+    match provider {
+        "modal" => ("Modal preempted its Function", "further down the order"),
+        "azure" => ("Azure took back its spot machine", "off spot machines"),
+        _ => ("AWS took back its spot machine", "off spot machines"),
+    }
 }
 
 fn capacity_of(cloud: &str) -> Capacity { if cloud == "cloudflare" { Capacity::cloudflare() } else { Capacity::modal() } }
@@ -1574,6 +1630,13 @@ impl<'a> ControlPlane<'a> {
         Ok(i)
     }
 
+    /// The control plane's RSA signing key (see `RsaKeyStore`): made once, by whichever request gets there first.
+    async fn rsa_key(&self) -> Result<RsaKeyStore> {
+        if let Some(k) = get_json::<RsaKeyStore>(self.store, RSA_KEY).await? { return Ok(k) }
+        let _ = self.store.put_if_absent(RSA_KEY, crate::io::json(&RsaKeyStore::generate())).await?;
+        get_json::<RsaKeyStore>(self.store, RSA_KEY).await?.ok_or_else(|| "the control plane's RSA key was not kept".to_string())
+    }
+
     pub async fn handle(&self, req: Request) -> Response {
         // (The status and a write of settings see one just made; the rest a read of the last ten seconds.)
         let fresh = url::Url::parse(&req.url).is_ok_and(|u| ["/status", "/settings"].contains(&u.path()));
@@ -1690,11 +1753,17 @@ impl<'a> ControlPlane<'a> {
         match (req.method.as_str(), url.path()) {
             ("GET", "/.well-known/openid-configuration") => Ok(Response::json(&serde_json::json!({
                 "issuer": plane_url, "jwks_uri": format!("{plane_url}/.well-known/jwks.json"), "response_types_supported": ["id_token"],
-                "subject_types_supported": ["public"], "id_token_signing_alg_values_supported": ["ES256"], "claims_supported": ["sub", "aud", "iss", "exp", "iat"] }))),
-            ("GET", "/.well-known/jwks.json") => Ok(Response::json(&serde_json::json!({ "keys": [self.identity().await?.signing.public_jwk()?] }))),
+                "subject_types_supported": ["public"], "id_token_signing_alg_values_supported": ["ES256", "RS256"], "claims_supported": ["sub", "aud", "iss", "exp", "iat"] }))),
+            // (Its RSA key beside the first, once Azure was connected: what Microsoft Entra checks its tokens with.)
+            ("GET", "/.well-known/jwks.json") => {
+                let mut keys = vec![self.identity().await?.signing.public_jwk()?];
+                if let Some(rsa) = get_json::<RsaKeyStore>(self.store, RSA_KEY).await? { keys.push(rsa.public_jwk()?) }
+                Ok(Response::json(&serde_json::json!({ "keys": keys })))
+            }
             ("GET", "/health") => {
                 let aws = self.aws_connection().await?.is_some_and(|a| a.connected);
-                let runners = aws || !self.config.launchers.is_empty() || self.own_containers();
+                let azure = self.azure_connection().await?.is_some_and(|a| a.connected);
+                let runners = aws || azure || !self.config.launchers.is_empty() || self.own_containers();
                 let moved_to = get_json::<String>(self.store, "moved_to").await?;
                 let mut health = serde_json::json!({ "plane": self.config.plane_id, "label": self.config.label, "version": VERSION, "github": self.config.app.is_some(), "gitlab": self.config.gitlabs().next().is_some(), "installed": self.installed().await, "aws": aws, "runners": runners });
                 // Moved: another control plane took over (the dashboard shows it as not in use). Standby: taking over,
@@ -1739,7 +1808,9 @@ impl<'a> ControlPlane<'a> {
                     // The pool that took it back is asked last for a while (it is short of machines now), and said
                     // with the note of it, by its account, which `spot_out` goes by.
                     let mut pool = String::new();
-                    if let (Some(region), Some(kind), Some(zone)) = (&j.region, &j.machine_type, &j.zone) {
+                    // (An Azure machine's pool is its size in its region: see `ANY_ZONE`.)
+                    let zone = j.zone.clone().or_else(|| (self.config.records.provider_of(&j.cloud) == "azure").then(|| ANY_ZONE.to_string()));
+                    if let (Some(region), Some(kind), Some(zone)) = (&j.region, &j.machine_type, &zone) {
                         let account = self.config.records.account_of(&j.cloud);
                         let _ = self.store.put(&pool_key(account, region, kind, zone), self.clock.now_ms().to_string()).await;
                         pool = format!(":{account}:{region}:{kind}:{zone}");
@@ -1764,7 +1835,8 @@ impl<'a> ControlPlane<'a> {
                 // otherwise only "The runner has received a shutdown signal" (a GitHub job: GitLab's says its own).
                 let said = if !j.gitlab.is_empty() || q.contains_key("gl") || self.config.records.provider_of(&j.cloud) == "modal" { String::new() } else {
                     let again = self.again_said(&j).await;
-                    aws::reclaim_said(&if j.provider == "local" { format!("SuperCI starts the job again by itself at once, {again}.") } else { format!("SuperCI runs the job again by itself, {again}, once its run has finished.") })
+                    let next = if j.provider == "local" { format!("SuperCI starts the job again by itself at once, {again}.") } else { format!("SuperCI runs the job again by itself, {again}, once its run has finished.") };
+                    if self.config.records.provider_of(&j.cloud) == "azure" { azure::reclaim_said(&next) } else { aws::reclaim_said(&next) }
                 };
                 Ok(Response::new(200, "text/x-shellscript", said))
             }
@@ -1915,6 +1987,26 @@ impl<'a> ControlPlane<'a> {
                 if !valid_word(&name) || name == "aws" || account_id.len() != 12 || !account_id.bytes().all(|b| b.is_ascii_digit()) || region.is_empty() { return Ok(Response::text(400, "unexpected account, word or region")) }
                 let a = self.verify_aws(&plane_url, AwsConnection { role_arn: role_arn(&account_id, &self.config.plane_id), account_id, region, connected: false, error: None, name, regions }).await?;
                 Ok(Response::json(&serde_json::json!({ "connected": a.connected, "error": a.error })))
+            }
+            // An Azure subscription connected, with the identity the dashboard made there with its owner's sign-in.
+            ("POST", "/azure/accounts") if self.dashboard(&req) => {
+                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
+                let text = |k: &str| body[k].as_str().unwrap_or_default().to_string();
+                let (tenant_id, subscription_id, client_id, region, ssh_key) = (text("tenantId"), text("subscriptionId"), text("clientId"), text("region"), text("sshKey"));
+                let regions: Vec<String> = body["regions"].as_array().into_iter().flatten().filter_map(|r| r.as_str().map(str::to_string)).collect();
+                // (Ids as Azure writes them: 32 hexadecimal digits in five groups.)
+                let id = |s: &String| s.len() == 36 && s.bytes().enumerate().all(|(i, b)| if [8, 13, 18, 23].contains(&i) { b == b'-' } else { b.is_ascii_hexdigit() });
+                let key = ssh_key.starts_with("ssh-") && ssh_key.len() <= 1000 && !ssh_key.bytes().any(|b| b.is_ascii_control());
+                if ![&tenant_id, &subscription_id, &client_id].into_iter().all(id) || !std::iter::once(&region).chain(&regions).all(|r| crate::spec::azure_region(r)) || !key { return Ok(Response::text(400, "unexpected tenant, subscription, identity, region or key")) }
+                let a = self.verify_azure(&plane_url, AzureConnection { tenant_id, subscription_id, client_id, region, ssh_key, connected: false, error: None, regions }).await?;
+                Ok(Response::json(&serde_json::json!({ "connected": a.connected, "error": a.error })))
+            }
+            // Azure runners removed (the dashboard deletes their resource group with the subscription's sign-in): the
+            // connection is forgotten, so no job goes there; adding Azure again connects anew.
+            ("POST", "/azure/forget") if self.dashboard(&req) => {
+                self.store.delete("azure").await?;
+                self.cache.azure_tokens.borrow_mut().clear();
+                Ok(Response::json(&serde_json::json!({ "azure": false })))
             }
             ("POST", "/aws/forget") if self.dashboard(&req) => {
                 // (A further account's, by its word.)
@@ -2518,6 +2610,7 @@ impl<'a> ControlPlane<'a> {
             "aws": self.aws_connection().await?,
             "aws_regions": self.aws_connection().await?.map(|a| self.aws_regions(&a)).unwrap_or_default(),
             "aws_further": self.further_aws().await?,
+            "azure": self.azure_connection().await?,
             "aws_networks": self.config.aws_networks,
             "cloudflare_location": self.config.cloudflare_location,
             "cloudflare_image": self.config.cloudflare_image,
@@ -2556,6 +2649,8 @@ impl<'a> ControlPlane<'a> {
             // Modal Functions preempted this month (UTC), and jobs run again for it (see `MODAL_FUNCTIONS`).
             "preempted": self.preempted(now).await,
             "aws_budget_stopped_ms": self.store.get(BUDGET_STOPPED_KEY).await.ok().flatten().and_then(|at| at.parse::<u64>().ok()),
+            // (And machines in Azure, `Runner::Azure`: one from before takes no Azure subscription.)
+            "azure_runners": true,
             // (What a cloud said beside its answers: a client release it will stop taking.)
             "cloud_says": self.store.get(CLOUD_SAYS_KEY).await.ok().flatten().and_then(|v| serde_json::from_str::<serde_json::Value>(&v).ok()).unwrap_or_else(|| serde_json::json!([])),
             // Kinds of image whose pinned build its maker deleted, with the one jobs boot instead (see `IMAGE_LEFT`).
@@ -2635,7 +2730,7 @@ impl<'a> ControlPlane<'a> {
             // (A refusal by the account's organization is no permission this control plane's role lacks: giving the
             // role more would change nothing.)
             Err(e) if aws::refusal(e).is_some_and(|r| matches!(r.by, aws::By::Organization | aws::By::OrganizationResources)) => {}
-            Err(e) if ["AccessDenied", "UnauthorizedOperation", "not authorized"].iter().any(|d| e.contains(d)) => {
+            Err(e) if ["AccessDenied", "UnauthorizedOperation", "not authorized", "AuthorizationFailed"].iter().any(|d| e.contains(d)) => {
                 let _ = put_json(self.store, &key, &serde_json::json!({ "at_ms": self.clock.now_ms(), "error": e.chars().take(300).collect::<String>() })).await;
             }
             Ok(_) => { if self.store.get(&key).await.ok().flatten().is_some() { let _ = self.store.delete(&key).await; } }
@@ -2747,6 +2842,38 @@ impl<'a> ControlPlane<'a> {
         if a.connected { put_json(self.store, "aws_token_used", &used).await?; }
         Ok(Response::json(&serde_json::json!({ "connected": a.connected, "error": a.error })))
     }
+
+    /// Connected when Microsoft Entra gives the control plane a token for the identity and that reads its resource group.
+    async fn verify_azure(&self, plane_url: &str, mut a: AzureConnection) -> Result<AzureConnection> {
+        self.cache.azure_tokens.borrow_mut().remove(&a.client_id);
+        let check = async {
+            let token = self.azure_token(plane_url, &a).await?;
+            azure::group_there(self.http, &token, &a.subscription_id, &azure::group_name(&self.config.plane_id)).await
+        }.await;
+        a.connected = check.is_ok();
+        a.error = check.err().map(|e| e.chars().take(300).collect());
+        put_json(self.store, "azure", &a).await?;
+        Ok(a)
+    }
+
+    /// A token for the connected identity: one this control plane signs as its own identity provider (with its RSA
+    /// key: Microsoft Entra takes no other), exchanged with Microsoft Entra. Kept until five minutes before it ends.
+    async fn azure_token(&self, plane_url: &str, a: &AzureConnection) -> Result<String> {
+        let now = self.clock.now_ms();
+        if let Some(t) = self.cache.azure_tokens.borrow().get(&a.client_id) { if before(now + 300_000, t.expires_at_ms) { return Ok(t.access_token.clone()) } }
+        let secs = now / 1000;
+        let assertion = self.rsa_key().await?.jwt(&serde_json::json!({ "iss": plane_url, "sub": format!("plane:{}", self.config.plane_id), "aud": azure::AUDIENCE, "jti": crate::crypto::random_token(12), "iat": secs, "nbf": secs, "exp": secs + 300 }))?;
+        let token = azure::token(self.http, &a.tenant_id, &a.client_id, &assertion, now).await?;
+        self.cache.azure_tokens.borrow_mut().insert(a.client_id.clone(), token.clone());
+        Ok(token.access_token)
+    }
+
+    /// The Azure subscription connected, if one is.
+    async fn azure_connection(&self) -> Result<Option<AzureConnection>> { get_json::<AzureConnection>(self.store, "azure").await }
+
+    /// The regions a place of Azure's (its spot machines, its on-demand ones) starts machines in, in order: as
+    /// `place_regions` for AWS's.
+    fn azure_regions(&self, a: &AzureConnection, place: &str, only: Option<&str>) -> Vec<String> { self.regions_among(a.regions(), place, only) }
 
     /// Credentials for the connected role: a token this control plane signs as its own identity provider, exchanged with STS.
     pub(crate) async fn aws_creds(&self, plane_url: &str, a: &AwsConnection) -> Result<Credentials> {
@@ -2991,8 +3118,10 @@ impl<'a> ControlPlane<'a> {
     /// The regions a place of AWS's (its spot machines, its on-demand ones) starts machines in, in order: its own, of
     /// those the control plane is set up in; else all of those. With `only` (a job's `region=`), that one alone, when
     /// it is among them; else none.
-    fn place_regions(&self, a: &AwsConnection, place: &str, only: Option<&str>) -> Vec<String> {
-        let all = self.aws_regions(a);
+    fn place_regions(&self, a: &AwsConnection, place: &str, only: Option<&str>) -> Vec<String> { self.regions_among(self.aws_regions(a), place, only) }
+
+    /// Of the regions a cloud account is set up in (`all`), those a place starts machines in.
+    fn regions_among(&self, all: Vec<String>, place: &str, only: Option<&str>) -> Vec<String> {
         let own: Vec<String> = self.config.routing.pool(place).map(|p| p.regions.iter().filter(|r| all.contains(r)).cloned().collect()).unwrap_or_default();
         let regions = if own.is_empty() { all } else { own };
         match only { Some(only) => regions.into_iter().filter(|r| r == only).collect(), None => regions }
@@ -3168,7 +3297,7 @@ impl<'a> ControlPlane<'a> {
         if self.config.records.provider_of(&j.cloud) == "modal" { return again }
         let spec = self.config.parse(&j.label).and_then(|s| s.ok()).map(|s| s.or(&self.config.machine)).unwrap_or_default();
         match self.place(&spec, j.provider == "gitlab", true, &SpotOut::default(), false, &[]).await {
-            Ok(Placement::Run(places)) if places.iter().any(|(c, _, _)| self.config.records.aws_spot(c)) => "on a spot machine again as nothing else in the order can run it",
+            Ok(Placement::Run(places)) if places.iter().any(|(c, _, _)| self.config.records.spot(c)) => "on a spot machine again as nothing else in the order can run it",
             _ => again,
         }
     }
@@ -3271,24 +3400,26 @@ impl<'a> ControlPlane<'a> {
 
     /// Where a job's machine may go, by the order and limits set in the dashboard (see `Routing`): the places that can
     /// run it now, first to last. The job goes to the first; to the next when that one cannot start its machine.
-    /// `no_spot`: AWS's spot machines are passed over when another place can run it (see `Job::no_spot`, `spot_out`);
-    /// `out`: so are those of a place whose regions are all passed over.
+    /// `no_spot`: AWS's and Azure's spot machines are passed over when another place can run it (see `Job::no_spot`,
+    /// `spot_out`); `out`: so are those of a place whose regions are all passed over.
     /// `no_function`: Modal's Functions likewise, for a job Modal preempted.
     async fn place(&self, spec: &Spec, gitlab: bool, no_spot: bool, out: &SpotOut, no_function: bool, failed_at: &[String]) -> Result<Placement> {
         let aws = self.aws_connection().await?.filter(|a| a.connected);
         let routing = &self.config.routing;
         let mut connected = vec![];
         if aws.is_some() { connected.extend(["aws".to_string(), AWS_ON_DEMAND.to_string()]) }
+        let azure = self.azure_connection().await?.filter(|a| a.connected);
+        if azure.is_some() { connected.extend(["azure".to_string(), AZURE_ON_DEMAND.to_string()]) }
         // (A further AWS account's runners, with their connection.)
         let further: Vec<AwsConnection> = self.further_aws().await?.into_iter().filter(|a| a.connected).collect();
         for r in self.config.records.runners.iter().filter(|r| !r.gone && further.iter().any(|a| a.name == r.account)) { connected.push(r.name.clone()) }
         if self.own_containers() { connected.push(self.config.own_cloud.clone()) }
         for a in &self.config.launchers { if !connected.contains(&a.cloud) { connected.push(a.cloud.clone()) } }
-        // The order as set; places connected since then come after it (AWS's on-demand machines: right after its spot ones).
+        // The order as set; places connected since then come after it (a cloud's on-demand machines: right after its spot ones).
         let mut order: Vec<String> = routing.order.iter().map(|p| p.cloud.clone()).collect();
         for c in &connected {
             if order.contains(c) { continue }
-            match order.iter().position(|o| o == "aws") { Some(at) if c == AWS_ON_DEMAND => order.insert(at + 1, c.clone()), _ => order.push(c.clone()) }
+            match order.iter().position(|o| o == account_of(c)) { Some(at) => order.insert(at + 1, c.clone()), None => order.push(c.clone()) }
         }
         // A label naming a provider means all of its runners, as the order has them.
         let candidates: Vec<String> = match &spec.cloud {
@@ -3314,6 +3445,7 @@ impl<'a> ControlPlane<'a> {
             let Some(cloud) = each.next() else { break };
             let name = cloud_name(cloud);
             let runner = match cloud.as_str() {
+                "azure" | AZURE_ON_DEMAND => azure.clone().map(|a| (Capacity::azure(), Runner::Azure(a))),
                 "aws" | AWS_ON_DEMAND => aws.clone().map(|a| (Capacity::aws(), Runner::Aws(a))),
                 c if self.config.records.provider_of(c) == "aws" => further.iter().find(|a| a.name == self.config.records.account_of(c)).filter(|_| self.config.records.runners.iter().any(|r| r.name == c && !r.gone)).map(|a| (Capacity::aws(), Runner::Aws(a.clone()))),
                 c if self.config.records.launcher_word(c) == self.config.own_cloud && self.own_containers() => Some((capacity_of(self.config.records.provider_of(c)), Runner::Own)),
@@ -3352,25 +3484,30 @@ impl<'a> ControlPlane<'a> {
             if gitlab && self.config.records.provider_of(cloud) == "modal" { never.push("Modal runs no Docker (GitLab jobs run in Docker)".into()); continue }
             if gitlab && spec.os() == "windows" { never.push(format!("{name} runs no GitLab jobs on Windows")); continue }
             let size = match capacity.fit(spec) { Ok(size) => size, Err(why) => { never.push(format!("{name} runs {why}")); continue } };
-            // Its label names an AWS region: AWS's runners that start machines there, and no others.
+            // Its label names a region of AWS's or Azure's: that cloud's runners that start machines there, and no others.
             if let Some(region) = &spec.region {
                 match &runner {
                     Runner::Aws(a) if !self.place_regions(a, cloud, Some(region)).is_empty() => {}
-                    Runner::Aws(_) => { never.push(format!("{name} starts no machines in {region}")); continue }
-                    _ => { never.push(format!("{name} is not AWS (region={region})")); continue }
+                    Runner::Azure(a) if !self.azure_regions(a, cloud, Some(region)).is_empty() => {}
+                    Runner::Aws(_) | Runner::Azure(_) => { never.push(format!("{name} starts no machines in {region}")); continue }
+                    _ => { never.push(format!("{name} is not {} (region={region})", cloud_name(crate::spec::region_cloud(region)))); continue }
                 }
             }
-            // Its label asks for an on-demand machine: not AWS's spot ones.
-            if self.config.records.aws_spot(cloud) && spec.on_demand() { never.push("AWS spot machines are not asked for (spot=false)".into()); continue }
+            // Its label asks for an on-demand machine: not a cloud's spot ones.
+            if self.config.records.spot(cloud) && spec.on_demand() { never.push(format!("{} spot machines are not asked for (spot=false)", cloud_name(self.config.records.provider_of(cloud)))); continue }
             // (Nor preemptible Functions.)
             if self.config.records.modal_function(cloud) && spec.on_demand() { never.push("Modal's Functions are not asked for (spot=false)".into()); continue }
             // On-demand machines kept for the jobs that ask for one: no place for the others to go on to.
-            if pool.is_some_and(|p| p.asked_only) && self.config.records.aws_on_demand(cloud) && !spec.on_demand() { never.push(format!("{name} takes only jobs that ask for it (spot=false)")); continue }
+            if pool.is_some_and(|p| p.asked_only) && self.config.records.on_demand(cloud) && !spec.on_demand() { never.push(format!("{name} takes only jobs that ask for it (spot=false)")); continue }
             places.push((cloud.clone(), runner, size));
         }
         // Spot is passed over only when something else can take the job: with nothing else, a spot machine it is.
-        let all_out = |runner: &Runner, place: &str| matches!(runner, Runner::Aws(a) if self.place_regions(a, place, spec.region.as_deref()).iter().all(|r| out.region_out(a.account(), r)));
-        let passed = |(c, runner, _): &(String, Runner, Size)| (no_spot || all_out(runner, c)) && self.config.records.aws_spot(c);
+        let all_out = |runner: &Runner, place: &str| match runner {
+            Runner::Aws(a) => self.place_regions(a, place, spec.region.as_deref()).iter().all(|r| out.region_out(a.account(), r)),
+            Runner::Azure(a) => self.azure_regions(a, place, spec.region.as_deref()).iter().all(|r| out.region_out("azure", r)),
+            _ => false,
+        };
+        let passed = |(c, runner, _): &(String, Runner, Size)| (no_spot || all_out(runner, c)) && self.config.records.spot(c);
         if places.iter().any(|p| !passed(p)) { places.retain(|p| !passed(p)) }
         // (And Functions, for a job Modal preempted.)
         if no_function && places.iter().any(|(c, _, _)| !self.config.records.modal_function(c)) { places.retain(|(c, _, _)| !self.config.records.modal_function(c)) }
@@ -3467,12 +3604,54 @@ impl<'a> ControlPlane<'a> {
         true
     }
 
+    /// What each of these sizes costs an hour in an Azure region now (see `azure::prices`), read at most every ten
+    /// minutes. Not read: none known.
+    async fn azure_prices(&self, region: &str, sizes: &[azure::MachineSize], spot: bool, now: u64) -> HashMap<String, f64> {
+        let names: Vec<String> = sizes.iter().map(|s| s.name.clone()).collect();
+        let key = format!("{region}/{spot}/{}", names.join(","));
+        if let Some((prices, _)) = self.cache.azure_prices.borrow().get(&key).filter(|(_, until)| before(now, *until)) { return prices.clone() }
+        let Ok(prices) = azure::prices(self.http, region, &names, spot).await else { return HashMap::new() };
+        self.cache.azure_prices.borrow_mut().insert(key, (prices.clone(), now + 600_000));
+        prices
+    }
+
+    /// Whether a job's Azure machine is lost before it began anything: Azure found it no place after taking the
+    /// request for it, or took it back (a spot machine goes whole). Its size is then asked last for a while, as one
+    /// Azure had no room for. Not known (Azure did not say): not lost.
+    async fn azure_lost(&self, plane_url: &str, j: &Job) -> bool {
+        let (Some(id), Ok(Some(a))) = (&j.machine_id, self.azure_connection().await) else { return false };
+        let Ok(token) = self.azure_token(plane_url, &a).await else { return false };
+        let lost = matches!(azure::standing(self.http, &token, &a.subscription_id, &azure::group_name(&self.config.plane_id), id).await, Ok(azure::Standing::Failed(_) | azure::Standing::Gone));
+        if let (true, false, Some(region), Some(kind)) = (lost, j.on_demand, &j.region, &j.machine_type) { let _ = self.store.put(&pool_key("azure", region, kind, ANY_ZONE), self.clock.now_ms().to_string()).await; }
+        lost
+    }
+
+    /// Removes the machines in Azure that no job of this control plane's has any more, once an hour: one whose removal
+    /// Azure did not take, one that turned itself off at its time bound (in Azure a machine turned off is still there,
+    /// and paid for), a runner that only said why its job failed. Not one made in the last ten minutes (its job's
+    /// record may not say it yet).
+    async fn azure_upkeep(&self, plane_url: &str, now: u64) {
+        let Ok(Some(a)) = self.azure_connection().await.map(|a| a.filter(|a| a.connected)) else { return };
+        let Ok(token) = self.azure_token(plane_url, &a).await else { return };
+        let group = azure::group_name(&self.config.plane_id);
+        let listed = azure::machines(self.http, &token, &a.subscription_id, &group).await;
+        self.note_permission("azure", "StartMachines", &listed).await;
+        let up: Vec<String> = self.live_jobs().await.unwrap_or_default().into_iter().filter(|(_, j)| !over(j)).filter_map(|(_, j)| j.machine_id).collect();
+        for m in listed.unwrap_or_default() {
+            if m.plane == self.config.plane_id && !up.contains(&m.name) && before(m.made_ms + 600_000, now) { let _ = azure::delete(self.http, &token, &a.subscription_id, &group, &m.name).await; }
+        }
+    }
+
     async fn stop_machine(&self, plane_url: &str, j: &Job) {
         let Some(id) = &j.machine_id else { return };
         if self.config.records.provider_of(&j.cloud) == "aws" {
             if let Ok(Some(a)) = self.aws_connection_of(&j.cloud).await {
                 let region = j.region.clone().unwrap_or(a.region.clone());
                 if let Ok(c) = self.aws_creds(plane_url, &a).await { let _ = aws::terminate_instance(self.http, &region, &c, id, self.clock.now_ms()).await; }
+            }
+        } else if self.config.records.provider_of(&j.cloud) == "azure" {
+            if let Ok(Some(a)) = self.azure_connection().await {
+                if let Ok(token) = self.azure_token(plane_url, &a).await { let _ = azure::delete(self.http, &token, &a.subscription_id, &azure::group_name(&self.config.plane_id), id).await; }
             }
         } else if let Some(c) = self.containers.filter(|_| self.config.records.launcher_word(&j.cloud) == self.config.own_cloud && self.own_containers()) {
             let _ = c.stop(id).await;
@@ -3960,13 +4139,13 @@ impl<'a> ControlPlane<'a> {
                 }
                 Placement::Fail(why) => { intrinsic = true; return Err(why) }
             };
-            // (AWS's first account's two runners are one word with `on_demand`, as jobs have always said; a further
-            // account's each its own.)
-            let cloud_of = |p: &str, r: &Runner| match r { Runner::Aws(a) if a.name.is_empty() => "aws".to_string(), _ => p.to_string() };
+            // (AWS's first account's two runners are one word with `on_demand`, as jobs have always said, and so are
+            // Azure's; a further account's each its own.)
+            let cloud_of = |p: &str, r: &Runner| match r { Runner::Aws(a) if a.name.is_empty() => "aws".to_string(), Runner::Azure(_) => "azure".to_string(), _ => p.to_string() };
             job.state = "launching".into();
             job.error = None;
             job.cloud = cloud_of(&places[0].0, &places[0].1);
-            job.on_demand = self.config.records.aws_on_demand(&places[0].0);
+            job.on_demand = self.config.records.on_demand(&places[0].0);
             let mut name = format!("{}-{}{}{}", runner_prefix(self.config.name(), &self.config.plane_id), if gitlab { "gl" } else { "" }, if gitlab { gitlab::local(&job.gitlab, job.job_id) } else { job.job_id.to_string() }, job.runner_suffix);
             let work = if job.provider == "local" {
                 // A run from a computer: its runner takes the job from this control plane, at its own address.
@@ -4025,6 +4204,9 @@ impl<'a> ControlPlane<'a> {
             let (mut tried_spot, mut tried_on_demand, mut out_of_time) = (false, false, false);
             // The same, of on-demand machines alone: whether a region refused one, and only for the account's limits.
             let (mut on_demand_refused, mut on_demand_quota_only) = (false, true);
+            // The clouds whose machines were asked for (AWS, Azure), as what they said is worded; and the one whose
+            // on-demand machine was last refused.
+            let (mut asked, mut refused_by) = (Vec::<&'static str>::new(), "aws");
             // What each place said where starting the machine failed.
             let mut failures: Vec<(String, String)> = vec![];
             let (mut more_spot, mut gone) = (false, false);
@@ -4046,7 +4228,7 @@ impl<'a> ControlPlane<'a> {
                     }
                 }
                 job.cloud = cloud_of(&place, &runner);
-                job.on_demand = self.config.records.aws_on_demand(&place);
+                job.on_demand = self.config.records.on_demand(&place);
                 // What only the place before had (a spot machine's notice, Cloudflare's price while waiting).
                 job.notice = None;
                 job.waiting_usd_per_hour = None;
@@ -4056,6 +4238,7 @@ impl<'a> ControlPlane<'a> {
                 let tried: Result<Tried> = match runner {
                     Runner::Aws(a) => async {
                         let on_demand = self.config.records.aws_on_demand(&place);
+                        if !asked.contains(&"AWS") { asked.push("AWS") }
                         let notes = aws_notes(a.account());
                         if on_demand { tried_on_demand = true } else { tried_spot = true }
                         // An organization that allowed no spot machine within the last ten minutes is not asked again
@@ -4254,6 +4437,87 @@ impl<'a> ControlPlane<'a> {
                         job.local_disk = !job.ramdisk && spec.os() == "linux" && machine.kind.split('.').next().is_some_and(|family| family.ends_with('d') && crate::spec::FAMILIES.iter().any(|(f, _)| *f == family));
                         Ok(Tried::Started(machine.id, machine.kind))
                     }.await,
+                    Runner::Azure(a) => async {
+                        let on_demand = self.config.records.on_demand(&place);
+                        if on_demand { tried_on_demand = true } else { tried_spot = true }
+                        if !asked.contains(&"Azure") { asked.push("Azure") }
+                        let token = self.azure_token(plane_url, &a).await?;
+                        job.cpu = Some(size.cpu);
+                        // A spot machine says when Azure takes it back, with a link only it has.
+                        job.notice = (!on_demand).then(|| crate::crypto::random_token(18));
+                        let notice = job.notice.as_ref().map(|t| if gitlab { format!("{plane_url}/interrupted?gl={}&t={t}", gitlab::local(&job.gitlab, job.job_id)) } else { format!("{plane_url}/interrupted?runner={name}&t={t}") });
+                        let user_data = azure::runner_user_data(&work, self.machine_minutes(&place), notice.as_deref())?;
+                        // It says how its own start went, with a link only it has, as an AWS machine does.
+                        let user_data = if plane_url.starts_with("https://") {
+                            let token = job.hello.get_or_insert_with(|| crate::crypto::random_token(18)).clone();
+                            let link = if gitlab { format!("{plane_url}/hello?gl={}&t={token}", gitlab::local(&job.gitlab, job.job_id)) } else { format!("{plane_url}/hello?runner={name}&t={token}") };
+                            aws::with_hello(user_data.clone(), &link).unwrap_or(user_data)
+                        } else { user_data };
+                        let sizes = azure::sizes(&spec);
+                        let group = azure::group_name(&self.config.plane_id);
+                        let tags = vec![("Name".to_string(), machine_name_in_aws(self.config.name(), &job.repo, job.job_id)), ("superci-plane".into(), self.config.plane_id.clone()), ("superci-job".into(), job.job_id.to_string()), ("superci-repo".into(), job.repo.clone())];
+                        let mut launched = None;
+                        // Its regions in order: the next when this one has no room (capacity or quota) for any of the sizes.
+                        let regions = self.azure_regions(&a, &place, spec.region.as_deref());
+                        let job_word = if gitlab { format!("gl{}", gitlab::local(&job.gitlab, job.job_id)) } else { job.job_id.to_string() };
+                        let mut each = regions.iter();
+                        loop {
+                            let Some(region) = each.next() else { break };
+                            if self.clock.now_ms().saturating_sub(began) > LAUNCH_BUDGET_MS { return Ok(Tried::OutOfTime) }
+                            let said = |what: &str| format!("{region}{}: {what}", if on_demand { " on-demand" } else { "" });
+                            // What each size costs there now; a spot machine is asked for at the least costly first.
+                            let prices = self.azure_prices(region, &sizes, !on_demand, now).await;
+                            let mut order = sizes.clone();
+                            if !on_demand { order.sort_by(|a, b| prices.get(&a.name).copied().unwrap_or(f64::MAX).total_cmp(&prices.get(&b.name).copied().unwrap_or(f64::MAX))) }
+                            // Sizes Azure had no spot machine of in the last quarter of an hour, or took one back
+                            // of: asked last. In the last minute, or one Azure does not offer there: not at all.
+                            let avoid: Vec<String> = if on_demand { vec![] } else { self.pools_to_avoid("azure", region, &taken_back, now).await.into_iter().map(|(kind, _)| kind).collect() };
+                            order.sort_by_key(|s| avoid.contains(&s.name));
+                            let skip: Vec<String> = self.pools_to_skip("azure", region, !on_demand, self.clock.now_ms()).await.into_iter().map(|(kind, _)| kind).collect();
+                            let machine_name = azure::machine_name(&job_word, &crate::crypto::random_id(6));
+                            let launch = azure::Launch { subscription: &a.subscription_id, group: &group, region, name: &machine_name, sizes: &order, skip: &skip, ubuntu: spec.ubuntu(now), arm: spec.arch() == "arm64",
+                                user_data: &user_data, disk_gb: size.disk_gb, tags: &tags, spot: !on_demand, ssh_key: &a.ssh_key, clock: self.clock, timer: self.timer };
+                            let mut told = azure::Told::default();
+                            let machine = azure::start(self.http, &token, &launch, &mut told).await;
+                            // Each request and its answer is kept with the job (the last two dozen).
+                            let mut at = self.clock.now_ms().saturating_sub(job.at_ms).saturating_sub(told.asked.iter().map(|a| a.2).sum());
+                            for (kind, said, ms) in told.asked.drain(..) { let usd = prices.get(&kind).copied().unwrap_or(0.0); job.asks.push(Ask { at, kind, zone: String::new(), spot: !on_demand, said, ms, pools: 0, usd }); at += ms }
+                            if job.asks.len() > 24 { let over = job.asks.len() - 24; job.asks.drain(..over); }
+                            // A size Azure does not offer there is not asked for again (for a day); one it had no
+                            // spot machine of is remembered, for the jobs that come next.
+                            for (kind, said) in &told.refused {
+                                if azure::unoffered(said) { let _ = self.store.put(&unoffered_key("azure", region, kind, ANY_ZONE), now.to_string()).await; }
+                                else if !on_demand && !azure::at_limit(said) { let _ = self.store.put(&pool_key("azure", region, kind, ANY_ZONE), now.to_string()).await; }
+                            }
+                            self.note_permission("azure", "StartMachines", &machine).await;
+                            match machine {
+                                Ok(m) => { launched = Some((region.clone(), m, prices)); break }
+                                Err(e) if azure::out_of_room(&e) => {
+                                    let quota = azure::at_limit(&e);
+                                    quota_only &= quota;
+                                    if on_demand { on_demand_refused = true; on_demand_quota_only &= quota; refused_by = "azure" }
+                                    let answer = said(azure::word(&e));
+                                    if !answers.contains(&answer) { answers.push(answer) }
+                                    last = said(&e);
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        let Some((region, machine, prices)) = launched else {
+                            // No region has room: what the regions said of spot goes with the job, down the order.
+                            if !answers.is_empty() && tried_spot { job.spot_refused = Some(answers.join("; ").chars().take(300).collect()) }
+                            return Ok(Tried::NoRoom)
+                        };
+                        if !on_demand { job.spot_refused = None }
+                        // What it costs now, as Azure's price list has it (not read: on-demand's, about); with its address, and its disk when that is a managed one.
+                        job.cpu = Some(machine.size.cpus);
+                        job.usd_per_hour = Some(prices.get(&machine.size.name).copied().unwrap_or_else(|| azure::on_demand_usd_per_hour(machine.size.cpus, machine.size.ram_gb)) + azure::extras_usd_per_hour(size.disk_gb, machine.own_disk));
+                        job.region = Some(region);
+                        job.zone = None;
+                        job.disk_gb = Some(size.disk_gb);
+                        job.local_disk = machine.own_disk;
+                        Ok(Tried::Started(machine.id, machine.size.name))
+                    }.await,
                     Runner::Own => async {
                         // (Sized for the job where it was placed.)
                         job.cpu = Some(size.cpu);
@@ -4317,8 +4581,8 @@ impl<'a> ControlPlane<'a> {
                     // Remembered with the job: its next try starts with the places that have not failed it.
                     Err(e) => {
                         if !job.failed_at.contains(&place) { job.failed_at.push(place.clone()) }
-                        // AWS failing alike for its spot and its on-demand machines (its network, its permissions) is said once.
-                        if !(self.config.records.aws_on_demand(&place) && failures.iter().any(|(p, said)| self.config.records.aws_spot(p) && self.config.records.account_of(p) == self.config.records.account_of(&place) && *said == e)) { failures.push((place, e)) }
+                        // A cloud failing alike for its spot and its on-demand machines (its network, its permissions) is said once.
+                        if !(self.config.records.on_demand(&place) && failures.iter().any(|(p, said)| self.config.records.spot(p) && self.config.records.account_of(p) == self.config.records.account_of(&place) && *said == e)) { failures.push((place, e)) }
                     }
                 }
             }
@@ -4360,20 +4624,20 @@ impl<'a> ControlPlane<'a> {
                     // limit not letting its machine start: a job larger than that limit would wait for room that
                     // never comes, when the spot limit it ran under a moment ago is free. A spot machine is asked
                     // for again (the pool that took one back is asked last, see `pools_to_avoid`).
-                    if at_limit && !tried_spot && !job.spot_again && matches!(self.place(&spec, gitlab, false, &SpotOut::default(), job.no_spot, &job.failed_at).await, Ok(Placement::Run(p)) if p.iter().any(|(c, _, _)| self.config.records.aws_spot(c))) {
+                    if at_limit && !tried_spot && !job.spot_again && matches!(self.place(&spec, gitlab, false, &SpotOut::default(), job.no_spot, &job.failed_at).await, Ok(Placement::Run(p)) if p.iter().any(|(c, _, _)| self.config.records.spot(c))) {
                         return Err(format!("{BACK_ON_SPOT}{}", answers.join("; ")))
                     }
-                    if at_limit { return Err(format!("{AT_LIMIT}{}", answers.join("; "))) }
+                    if at_limit { return Err(format!("{}{}", at_limit_of(refused_by), answers.join("; "))) }
                     return Err(match failures.len() {
                         0 if out_of_time => last,
                         // Only spot machines were asked for, no region has one, and nothing else in the order can run
                         // it: it waits for one (see `WAIT_FOR_SPOT`).
-                        0 if tried_spot && !tried_on_demand && !answers.is_empty() => format!("{WAIT_FOR_SPOT}{}", answers.join("; ")),
+                        0 if tried_spot && !tried_on_demand && !answers.is_empty() => format!("{}{}", wait_for_spot(&asked), answers.join("; ")),
                         // No spot machine now, and on-demand refused only for the account's limit: it waits for a
                         // spot machine likewise (an on-demand one is asked for each time too, should the limit have room).
                         // (An on-demand refusal is among the answers: they are cleared only with a failure elsewhere.)
-                        0 if tried_spot && on_demand_refused && on_demand_quota_only && spec.gpu.is_none() => format!("{WAIT_FOR_SPOT_AT_LIMIT}{}", answers.join("; ")),
-                        0 if answers.len() > 1 => format!("AWS had no room for it: {}", answers.join("; ")),
+                        0 if tried_spot && on_demand_refused && on_demand_quota_only && spec.gpu.is_none() => format!("{}{}", wait_for_spot_at_limit(&asked, refused_by), answers.join("; ")),
+                        0 if answers.len() > 1 => format!("{} had no room for it: {}", asked.join(" and "), answers.join("; ")),
                         0 => last,
                         // One place, and it failed: what it said, as it said it.
                         1 if answers.is_empty() && !out_of_time => failures.remove(0).1,
@@ -4381,7 +4645,7 @@ impl<'a> ControlPlane<'a> {
                             // Every place refused what the job asks (none a hiccup): it fails at once (see below).
                             if answers.is_empty() && !out_of_time && failures.iter().all(|(_, e)| refuses_alike(e)) { intrinsic = true; job.cloud = String::new() }
                             let mut said = vec![];
-                            if !answers.is_empty() { said.push(format!("AWS had no room ({})", answers.join("; "))) }
+                            if !answers.is_empty() { said.push(format!("{} had no room ({})", asked.join(" and "), answers.join("; "))) }
                             // (A refusal that names its cloud already is said as it is: "AWS lets this account…", not "AWS: AWS lets…".)
                             said.extend(failures.iter().map(|(place, e)| if e.starts_with(&format!("{} ", cloud_name(place))) { e.clone() } else { format!("{}: {e}", cloud_name(place)) }));
                             if out_of_time { said.push("out of time for more tries".into()) }
@@ -4430,36 +4694,43 @@ impl<'a> ControlPlane<'a> {
                 job.no_spot = false;
                 job.spot_again = true;
                 job.state = "waiting".into();
-                job.error = Some(format!("waiting: an on-demand machine for it does not fit your AWS account's on-demand limit; asking for a spot machine again ({})", said.chars().take(160).collect::<String>()));
+                let provider = self.config.records.provider_of(&job.cloud);
+                job.error = Some(format!("waiting: an on-demand machine for it does not fit your {} {}'s on-demand limit; asking for a spot machine again ({})", cloud_name(provider), limits_owner(provider), said.chars().take(160).collect::<String>()));
                 self.keep(&key, &*job).await?;
                 return self.timer.wake_in(2_000).await;
             }
-            let e = match e.strip_prefix(AT_LIMIT) {
+            let limited = ["aws", "azure"].into_iter().find_map(|p| e.strip_prefix(&at_limit_of(p)).map(|said| (p, said.to_string())));
+            let e = match limited {
                 None => e,
-                Some(said) => {
+                Some((provider, said)) => {
+                    let (cloud, owner) = (cloud_name(provider), limits_owner(provider));
                     let (ours, ended) = self.aws_machines_up(self.config.records.account_of(&job.cloud), job.job_id).await;
                     if ours > 0 {
                         job.state = "waiting".into();
-                        job.error = Some(format!("waiting: your AWS account's limit of running CPUs is in use by {ours} of your job{} there; it starts when one ends ({})", if ours == 1 { "" } else { "s" }, said.chars().take(160).collect::<String>()));
+                        job.error = Some(format!("waiting: your {cloud} {owner}'s limit of running CPUs is in use by {ours} of your job{} there; it starts when one ends ({})", if ours == 1 { "" } else { "s" }, said.chars().take(160).collect::<String>()));
                         self.keep(&key, &*job).await?;
                         return self.timer.wake_in(20_000).await;
                     }
-                    // None running, one ended a moment ago: AWS counts it a little longer. Nothing is waited for but that.
+                    // None running, one ended a moment ago: its cloud counts it a little longer. Nothing is waited for but that.
                     if ended > 0 {
                         job.state = "waiting".into();
-                        job.error = Some(format!("waiting: AWS still counts a machine of yours that ended a moment ago against your account's limit of running CPUs; trying again ({})", said.chars().take(160).collect::<String>()));
+                        job.error = Some(format!("waiting: {cloud} still counts a machine of yours that ended a moment ago against your {owner}'s limit of running CPUs; trying again ({})", said.chars().take(160).collect::<String>()));
                         self.keep(&key, &*job).await?;
                         return self.timer.wake_in(20_000).await;
                     }
-                    format!("Your AWS account's limits do not let this machine start: it asks for {} CPUs ({said}). Ask AWS for more in Service Quotas: “All Standard (A, C, D, H, I, M, R, T, Z) Spot Instance Requests” (https://console.aws.amazon.com/servicequotas/home/services/ec2/quotas/{}) or “Running On-Demand Standard (A, C, D, H, I, M, R, T, Z) instances” (https://console.aws.amazon.com/servicequotas/home/services/ec2/quotas/L-1216C47A).",
-                        job.cpu.unwrap_or(4), aws::SPOT_CPU_QUOTA)
+                    if provider == "azure" {
+                        format!("Your Azure subscription's limits do not let this machine start: it asks for {} CPUs ({said}). Ask Azure for more under Quotas in its portal ({}): its region's spot vCPUs, or the vCPUs of the machine family it names.", job.cpu.unwrap_or(4), azure::QUOTAS_LINK)
+                    } else {
+                        format!("Your AWS account's limits do not let this machine start: it asks for {} CPUs ({said}). Ask AWS for more in Service Quotas: “All Standard (A, C, D, H, I, M, R, T, Z) Spot Instance Requests” (https://console.aws.amazon.com/servicequotas/home/services/ec2/quotas/{}) or “Running On-Demand Standard (A, C, D, H, I, M, R, T, Z) instances” (https://console.aws.amazon.com/servicequotas/home/services/ec2/quotas/L-1216C47A).",
+                            job.cpu.unwrap_or(4), aws::SPOT_CPU_QUOTA)
+                    }
                 }
             };
             // No GPU machines allowed in the AWS account, or a launcher refusing what was asked (Modal: no GPUs
             // without a payment method): every job asking for it fails alike, at once.
             if !e.starts_with(SEVERAL) && refuses_alike(&e) { intrinsic = true; job.cloud = String::new() }
             // No spot machine anywhere and no other place for it: it waits for one, however long (as for a place that is full).
-            if e.starts_with(WAIT_FOR_SPOT) || e.starts_with(WAIT_FOR_SPOT_AT_LIMIT) {
+            if e.contains(WAITS_FOR_SPOT) {
                 job.state = "waiting".into();
                 job.error = Some(format!("{})", e.chars().take(280).collect::<String>()));
                 self.keep(&key, &*job).await?;
@@ -4498,13 +4769,14 @@ impl<'a> ControlPlane<'a> {
             return;
         }
         // Where it may run, cheapest and soonest first (no runner is registered at GitHub when there is no place for it).
-        enum Place { Own, Launcher(Launcher), Aws(AwsConnection) }
+        enum Place { Own, Launcher(Launcher), Aws(AwsConnection), Azure(AzureConnection) }
         let mut places = vec![];
         if self.own_containers() { places.push(Place::Own) }
         places.extend(["cloudflare", "modal"].iter().flat_map(|c| self.config.launchers.iter().filter(move |a| self.config.records.provider_of(&a.cloud) == *c)).map(|a| Place::Launcher(a.clone())));
         if let Ok(Some(a)) = self.aws_connection().await.map(|a| a.filter(|a| a.connected)) { places.push(Place::Aws(a)) }
         // (And each further AWS account's.)
         places.extend(self.further_aws().await.unwrap_or_default().into_iter().filter(|a| a.connected).map(Place::Aws));
+        if let Ok(Some(a)) = self.azure_connection().await.map(|a| a.filter(|a| a.connected)) { places.push(Place::Azure(a)) }
         if places.is_empty() { return }
         let Some(app) = self.app_of(job) else { return };
         let owner = Self::owner_of(app);
@@ -4554,6 +4826,27 @@ impl<'a> ControlPlane<'a> {
                             let network = match self.network(&a, &region, &creds, self.clock.now_ms()).await { Ok(n) => n, Err(e) => { started = Err(e); continue } };
                             let start = async |spot: bool| aws::run_instance(self.http, &creds, &aws::Launch { region: &region, network: network.as_ref(), image: &image, types: &types, user_data: &user_data, disk_gb: image_gb.max(30), disk_mibs: DISK_MIBS_INCLUDED, disk_iops: DISK_IOPS_INCLUDED, clock: None, skip: &[], tags: &tags, spot, os: "linux",
                                 avoid: &[], timer: Some(self.timer), jitter_ms: (job.job_id % 8) * 120, fleet: false, store_disk: None }, self.clock.now_ms(), &mut aws::Told::default()).await.map(|_| ());
+                            started = start(true).await;
+                            if started.is_err() && on_demand { started = start(false).await }
+                            if started.is_ok() { break }
+                        }
+                        started
+                    }
+                    Place::Azure(a) => {
+                        let token = self.azure_token(plane_url, &a).await?;
+                        let user_data = azure::runner_user_data(&work, 10, None)?;
+                        let sizes = azure::sizes(&Spec { cpu: Some(2), ram_gb: Some(4), ..Default::default() });
+                        let group = azure::group_name(&self.config.plane_id);
+                        let tags = vec![("Name".to_string(), machine_name_in_aws(self.config.name(), &job.repo, job.job_id)), ("superci-plane".into(), self.config.plane_id.clone()), ("superci-job".into(), job.job_id.to_string())];
+                        // A spot machine in the first region that has one, else an on-demand one, as on AWS. (Its
+                        // machine turns itself off after its job, and the hour's upkeep removes it: see `azure_upkeep`.)
+                        let on_demand = !self.config.routing.pool(AZURE_ON_DEMAND).is_some_and(|p| p.off);
+                        let (mut started, mut regions): (Result<()>, _) = (Err("no Azure region".into()), a.regions().into_iter());
+                        loop {
+                            let Some(region) = regions.next() else { break };
+                            let machine_name = azure::machine_name(&format!("{}x", job.job_id), &crate::crypto::random_id(6));
+                            let start = async |spot: bool| azure::start(self.http, &token, &azure::Launch { subscription: &a.subscription_id, group: &group, region: &region, name: &machine_name, sizes: &sizes, skip: &[], ubuntu: "ubuntu24", arm: false,
+                                user_data: &user_data, disk_gb: 30, tags: &tags, spot, ssh_key: &a.ssh_key, clock: self.clock, timer: self.timer }, &mut azure::Told::default()).await.map(|_| ());
                             started = start(true).await;
                             if started.is_err() && on_demand { started = start(false).await }
                             if started.is_ok() { break }
@@ -5852,11 +6145,14 @@ impl<'a> ControlPlane<'a> {
         // The store's own upkeep: what an earlier layout left is moved, a little each minute; what has passed its end
         // goes, once an hour (where the store does not remove it by itself).
         let _ = self.store.migrate(500).await;
-        if self.store.put_if_absent(&format!("upkeep:{}", now / 3_600_000), now.to_string()).await.unwrap_or(false) {
+        let hourly = self.store.put_if_absent(&format!("upkeep:{}", now / 3_600_000), now.to_string()).await.unwrap_or(false);
+        if hourly {
             let _ = self.store.put_until(&format!("upkeep:{}", now / 3_600_000), now.to_string(), now + 2 * 3_600_000).await;
             let _ = self.store.expire(now).await;
         }
         let plane_url = get_json::<String>(self.store, "plane_url").await?.unwrap_or_default();
+        // The machines in Azure that no job has any more go in that hour's turn too (see `azure_upkeep`).
+        if hourly { self.azure_upkeep(&plane_url, now).await }
         let (mut active, mut waiting) = (0, 0);
         // The jobs still cared for, once the indexes are built from the jobs kept before them (a batch at a time).
         let _ = self.reindex(150).await;
@@ -5933,8 +6229,10 @@ impl<'a> ControlPlane<'a> {
             // placed again, twice at most, then the job fails with why (GitHub would otherwise keep it queued for a day).
             if j.state == "launched" && !j.seen_in_progress {
                 let age = now.saturating_sub(j.launched_ms.unwrap_or(j.at_ms));
-                let (wait, up_by) = if self.config.records.provider_of(&j.cloud) == "aws" { (8 * 60_000, 90_000) } else { (3 * 60_000, 60_000) };
-                let late = before(wait, age);
+                // (A machine of AWS's or Azure's boots; a container starts.)
+                let (wait, up_by) = if ["aws", "azure"].contains(&self.config.records.provider_of(&j.cloud)) { (8 * 60_000, 90_000) } else { (3 * 60_000, 60_000) };
+                // (An Azure machine Azure found no place for, or took back before it began anything: late at once.)
+                let late = before(wait, age) || (self.config.records.provider_of(&j.cloud) == "azure" && self.azure_lost(&plane_url, &j).await);
                 // Once it has had time to come up and has begun nothing, GitHub is asked at every sweep whether the
                 // job it is for still waits (one request): a machine nobody waits for is ended then, not minutes later.
                 // (At once, when its job is known to have ended before any runner took it and the start missed the note.)
