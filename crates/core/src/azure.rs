@@ -176,6 +176,9 @@ pub struct Launch<'a> {
     pub ssh_key: &'a str,
     pub clock: &'a dyn Clock,
     pub timer: &'a dyn Timer,
+    /// When no further size is asked for (ms): a runtime answers one request only so long, and the rest is left for
+    /// the job's next try.
+    pub until_ms: u64,
 }
 
 /// A machine Azure started: its name (its id here), its size, and whether its disk is on the machine's own.
@@ -197,7 +200,7 @@ pub fn machine_name(job: &str, random: &str) -> String { format!("superci-{job}-
 /// The request for a machine of one size. Its disk on the size's own when that is large enough (nothing is billed
 /// for it, and it is the fastest the size has), else a managed one (premium SSD); everything made with the machine
 /// is removed with it.
-fn machine_body(l: &Launch<'_>, size: &MachineSize) -> serde_json::Value {
+fn machine_body(l: &Launch<'_>, name: &str, size: &MachineSize) -> serde_json::Value {
     let os_disk = if size.own_disk_gb >= l.disk_gb {
         serde_json::json!({ "createOption": "FromImage", "caching": "ReadOnly", "diskSizeGB": l.disk_gb, "deleteOption": "Delete", "diffDiskSettings": { "option": "Local", "placement": size.placement } })
     } else {
@@ -207,12 +210,12 @@ fn machine_body(l: &Launch<'_>, size: &MachineSize) -> serde_json::Value {
     let mut properties = serde_json::json!({
         "hardwareProfile": { "vmSize": size.name },
         "storageProfile": { "imageReference": image(l.ubuntu, l.arm), "osDisk": os_disk },
-        "osProfile": { "computerName": l.name, "adminUsername": "runner", "customData": crate::crypto::b64(l.user_data.as_bytes()),
+        "osProfile": { "computerName": name, "adminUsername": "runner", "customData": crate::crypto::b64(l.user_data.as_bytes()),
             "linuxConfiguration": { "disablePasswordAuthentication": true, "ssh": { "publicKeys": [{ "path": "/home/runner/.ssh/authorized_keys", "keyData": l.ssh_key }] } } },
         "securityProfile": { "securityType": "TrustedLaunch", "uefiSettings": { "secureBootEnabled": true, "vTpmEnabled": true } },
-        "networkProfile": { "networkApiVersion": NETWORK, "networkInterfaceConfigurations": [{ "name": l.name, "properties": { "primary": true, "deleteOption": "Delete",
+        "networkProfile": { "networkApiVersion": NETWORK, "networkInterfaceConfigurations": [{ "name": name, "properties": { "primary": true, "deleteOption": "Delete",
             "ipConfigurations": [{ "name": "ip", "properties": { "primary": true, "subnet": { "id": subnet },
-                "publicIPAddressConfiguration": { "name": l.name, "sku": { "name": "Standard" }, "properties": { "deleteOption": "Delete", "publicIPAllocationMethod": "Static" } } } }] } }] },
+                "publicIPAddressConfiguration": { "name": name, "sku": { "name": "Standard" }, "properties": { "deleteOption": "Delete", "publicIPAllocationMethod": "Static" } } } }] } }] },
         "diagnosticsProfile": { "bootDiagnostics": { "enabled": true } },
     });
     // A spot machine at whatever spot costs now (never more than on-demand), removed whole when Azure takes it back.
@@ -243,20 +246,24 @@ pub async fn standing(http: &dyn Http, token: &str, subscription: &str, group: &
 /// looks, so far apart (ms). One still on its way after that is taken as started (a sweep looks again).
 const LOOKS: (usize, u64) = (4, 1500);
 
-/// One machine of the first size Azure has room for: asked for one size after another (`MAX_TRIES` at most), each
-/// looked at until Azure has found it a place or said it has none. A machine Azure found none for is removed.
+/// One machine of the first size Azure has room for: asked for one size after another (`MAX_TRIES` at most, and none
+/// after `until_ms`), each looked at until Azure has found it a place or said it has none. A machine Azure found none
+/// for is removed; the next is asked for under a name of its own (`<name>-1`, …): Azure removes one after it has
+/// answered, and the name is not free until then.
 pub async fn start(http: &dyn Http, token: &str, l: &Launch<'_>, told: &mut Told) -> Result<Started> {
     let mut last = Err(format!("SkuNotAvailable: Azure has no machine size for it in {}", l.region));
-    let mut each = l.sizes.iter().filter(|s| !l.skip.contains(&s.name)).take(MAX_TRIES);
+    let mut each = l.sizes.iter().filter(|s| !l.skip.contains(&s.name)).take(MAX_TRIES).enumerate();
     loop {
-        let Some(size) = each.next() else { return last };
+        let Some((n, size)) = each.next() else { return last };
         let began = l.clock.now_ms();
-        let path = machine_path(l.subscription, l.group, l.name);
-        let mut made = arm(http, token, "PUT", &format!("{path}?api-version={COMPUTE}"), Some(&machine_body(l, size))).await.map(|_| ());
+        if n > 0 && !crate::io::before(began, l.until_ms) { return last }
+        let name = if n == 0 { l.name.to_string() } else { format!("{}-{n}", l.name) };
+        let path = machine_path(l.subscription, l.group, &name);
+        let mut made = arm(http, token, "PUT", &format!("{path}?api-version={COMPUTE}"), Some(&machine_body(l, &name, size))).await.map(|_| ());
         if made.is_ok() {
             let mut looks = 0..LOOKS.0;
             made = loop {
-                match standing(http, token, l.subscription, l.group, l.name).await {
+                match standing(http, token, l.subscription, l.group, &name).await {
                     Ok(Standing::Failed(why)) => break Err(why),
                     Ok(Standing::Up) => break Ok(()),
                     // (Not there, or Azure not saying: taken as on its way, and looked at again by a sweep.)
@@ -266,11 +273,11 @@ pub async fn start(http: &dyn Http, token: &str, l: &Launch<'_>, told: &mut Told
                 l.timer.pause(LOOKS.1).await;
             };
             // (What Azure left of one it found no place for goes before the next is asked for under its name.)
-            if made.is_err() { let _ = delete(http, token, l.subscription, l.group, l.name).await; }
+            if made.is_err() { let _ = delete(http, token, l.subscription, l.group, &name).await; }
         }
         told.asked.push((size.name.clone(), made.as_ref().err().map_or("started", |e| word(e)).to_string(), l.clock.now_ms().saturating_sub(began)));
         match made {
-            Ok(()) => return Ok(Started { id: l.name.to_string(), size: size.clone(), own_disk: size.own_disk_gb >= l.disk_gb }),
+            Ok(()) => return Ok(Started { id: name, size: size.clone(), own_disk: size.own_disk_gb >= l.disk_gb }),
             Err(e) if out_of_room(&e) => {
                 told.refused.push((size.name.clone(), word(&e).to_string()));
                 if region_full(&e) { return Err(e) }
@@ -498,7 +505,7 @@ mod tests {
 
     fn launch<'a>(sizes: &'a [MachineSize], skip: &'a [String], tags: &'a [(String, String)], timer: &'a Still, spot: bool) -> Launch<'a> {
         Launch { subscription: "sub", group: "superci-p1", region: "swedencentral", name: "superci-7-abc", sizes, skip, ubuntu: "ubuntu26", arm: false, user_data: "#!/bin/bash\necho hi\n",
-            disk_gb: 60, tags, spot, ssh_key: "ssh-rsa AAAA", clock: &At, timer }
+            disk_gb: 60, tags, spot, ssh_key: "ssh-rsa AAAA", clock: &At, timer, until_ms: u64::MAX }
     }
 
     #[test]
@@ -520,7 +527,7 @@ mod tests {
         let mut told = Told::default();
         let started = futures::executor::block_on(start(&azure, "tok", &launch(&all, &[], &tags, &timer, true), &mut told)).unwrap();
         // (Still on its way after the looks: taken as started, a sweep looks again.)
-        assert_eq!((started.id.as_str(), started.size.name.as_str(), started.own_disk), ("superci-7-abc", "Standard_D4lds_v7", true));
+        assert_eq!((started.id.as_str(), started.size.name.as_str(), started.own_disk), ("superci-7-abc-1", "Standard_D4lds_v7", true), "the second under a name of its own");
         assert_eq!(told.refused, vec![("Standard_D4alds_v7".to_string(), "SkuNotAvailable".to_string())]);
         assert_eq!(told.asked.iter().map(|a| a.1.as_str()).collect::<Vec<_>>(), ["SkuNotAvailable", "started"]);
         assert_eq!(*timer.0.borrow(), LOOKS.0 as u32, "looked at {} times, waiting between", LOOKS.0 + 1);
@@ -552,10 +559,11 @@ mod tests {
         let timer = Still(RefCell::new(0));
         let mut told = Told::default();
         let started = futures::executor::block_on(start(&azure, "tok", &launch(&all, &[], &tags, &timer, false), &mut told)).unwrap();
-        assert_eq!(started.size.name, "Standard_D4lds_v7");
+        assert_eq!((started.size.name.as_str(), started.id.as_str()), ("Standard_D4lds_v7", "superci-7-abc-1"));
         assert_eq!(told.refused, vec![("Standard_D4alds_v7".to_string(), "AllocationFailed".to_string())]);
         let calls = azure.1.borrow();
-        assert_eq!(calls.iter().filter(|c| c.0 == "DELETE").count(), 1, "the one Azure found no place for, removed (not there: fine)");
+        assert_eq!(calls.iter().filter(|c| c.0 == "DELETE").map(|c| c.1.split('?').next().unwrap().rsplit('/').next().unwrap()).collect::<Vec<_>>(), ["superci-7-abc"], "the one Azure found no place for, removed (not there: fine)");
+        assert!(calls.iter().filter(|c| c.0 == "PUT").map(|c| serde_json::from_str::<serde_json::Value>(&c.2).unwrap()["properties"]["osProfile"]["computerName"].as_str().unwrap().to_string()).eq(["superci-7-abc", "superci-7-abc-1"]));
         assert!(calls[0].2.contains("\"priority\"") == false, "on-demand asks for no priority");
         assert_eq!(*timer.0.borrow(), 0, "up at the first look");
     }
@@ -583,6 +591,10 @@ mod tests {
         let names: Vec<String> = all.iter().map(|s| s.name.clone()).collect();
         let (r, told) = run(&none, &names);
         assert!(r.unwrap_err().starts_with("SkuNotAvailable: Azure has no machine size for it in swedencentral") && told.asked.is_empty());
+        // Past its time: no further size is asked for, what was said last is said.
+        let late = Launch { until_ms: 0, ..launch(&all, &[], &tags, &timer, true) };
+        let mut told = Told::default();
+        assert_eq!((futures::executor::block_on(start(&none, "tok", &late, &mut told)).unwrap_err().as_str(), told.asked.len()), ("SkuNotAvailable: none", 1));
         // A request that cannot be made at all.
         let dropped = fake(|_, _, _| (0, serde_json::Value::Null));
         assert_eq!(run(&dropped, &[]).0.unwrap_err(), "connection dropped");

@@ -3626,10 +3626,10 @@ impl<'a> ControlPlane<'a> {
         lost
     }
 
-    /// Removes the machines in Azure that no job of this control plane's has any more, once an hour: one whose removal
-    /// Azure did not take, one that turned itself off at its time bound (in Azure a machine turned off is still there,
-    /// and paid for), a runner that only said why its job failed. Not one made in the last ten minutes (its job's
-    /// record may not say it yet).
+    /// Removes the machines in Azure that no job of this control plane's has any more, at every sweep (one listing):
+    /// one whose removal Azure did not take, one that turned itself off at its time bound, a runner that only said why
+    /// its job failed. In Azure a machine turned off is still there, paid for and counted against the subscription's
+    /// vCPUs until it is removed. Not one made in the last ten minutes (its job's record may not say it yet).
     async fn azure_upkeep(&self, plane_url: &str, now: u64) {
         let Ok(Some(a)) = self.azure_connection().await.map(|a| a.filter(|a| a.connected)) else { return };
         let Ok(token) = self.azure_token(plane_url, &a).await else { return };
@@ -4476,7 +4476,7 @@ impl<'a> ControlPlane<'a> {
                             let skip: Vec<String> = self.pools_to_skip("azure", region, !on_demand, self.clock.now_ms()).await.into_iter().map(|(kind, _)| kind).collect();
                             let machine_name = azure::machine_name(&job_word, &crate::crypto::random_id(6));
                             let launch = azure::Launch { subscription: &a.subscription_id, group: &group, region, name: &machine_name, sizes: &order, skip: &skip, ubuntu: spec.ubuntu(now), arm: spec.arch() == "arm64",
-                                user_data: &user_data, disk_gb: size.disk_gb, tags: &tags, spot: !on_demand, ssh_key: &a.ssh_key, clock: self.clock, timer: self.timer };
+                                user_data: &user_data, disk_gb: size.disk_gb, tags: &tags, spot: !on_demand, ssh_key: &a.ssh_key, clock: self.clock, timer: self.timer, until_ms: began + LAUNCH_BUDGET_MS };
                             let mut told = azure::Told::default();
                             let machine = azure::start(self.http, &token, &launch, &mut told).await;
                             // Each request and its answer is kept with the job (the last two dozen).
@@ -4846,7 +4846,7 @@ impl<'a> ControlPlane<'a> {
                             let Some(region) = regions.next() else { break };
                             let machine_name = azure::machine_name(&format!("{}x", job.job_id), &crate::crypto::random_id(6));
                             let start = async |spot: bool| azure::start(self.http, &token, &azure::Launch { subscription: &a.subscription_id, group: &group, region: &region, name: &machine_name, sizes: &sizes, skip: &[], ubuntu: "ubuntu24", arm: false,
-                                user_data: &user_data, disk_gb: 30, tags: &tags, spot, ssh_key: &a.ssh_key, clock: self.clock, timer: self.timer }, &mut azure::Told::default()).await.map(|_| ());
+                                user_data: &user_data, disk_gb: 30, tags: &tags, spot, ssh_key: &a.ssh_key, clock: self.clock, timer: self.timer, until_ms: self.clock.now_ms() + LAUNCH_BUDGET_MS }, &mut azure::Told::default()).await.map(|_| ());
                             started = start(true).await;
                             if started.is_err() && on_demand { started = start(false).await }
                             if started.is_ok() { break }
@@ -6151,8 +6151,8 @@ impl<'a> ControlPlane<'a> {
             let _ = self.store.expire(now).await;
         }
         let plane_url = get_json::<String>(self.store, "plane_url").await?.unwrap_or_default();
-        // The machines in Azure that no job has any more go in that hour's turn too (see `azure_upkeep`).
-        if hourly { self.azure_upkeep(&plane_url, now).await }
+        // The machines in Azure that no job has any more, at every sweep (see `azure_upkeep`).
+        self.azure_upkeep(&plane_url, now).await;
         let (mut active, mut waiting) = (0, 0);
         // The jobs still cared for, once the indexes are built from the jobs kept before them (a batch at a time).
         let _ = self.reindex(150).await;

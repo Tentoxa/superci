@@ -5743,6 +5743,13 @@ mark();load()})();</script>"#;
                 None => left.push(format!("Its role in AWS account {id} (sign in with AWS to remove it).")),
             }
         }
+        // Its part in Azure (its resource group, with its machines, networks and identity, and its role), with the sign-in.
+        if let Some(subscription) = status["azure"]["subscription_id"].as_str() {
+            match self.azure.clone() {
+                Some(mut a) => { a.subscription_id = subscription.to_string(); if let Err(e) = azure::disconnect_runners(&mut a, plane.plane_id()) { left.push(format!("Its resource group superci-{} in Azure subscription {subscription} ({e}).", plane.plane_id())) } }
+                None => left.push(format!("Its resource group superci-{} and role in Azure subscription {subscription} (sign in with Microsoft to remove them).", plane.plane_id())),
+            }
+        }
         let launcher = |c: &str| status["launchers"].as_array().is_some_and(|a| a.iter().any(|a| a["cloud"].as_str().is_some_and(|w| records.provider_of(w) == c && !(w == c && matches!(plane, Plane::Cloudflare { .. })))));
         if launcher("cloudflare") {
             match self.cloudflare() {

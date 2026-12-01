@@ -24,7 +24,7 @@ On Modal, a job can start from an image of your own with its tools in it already
 
 Modal Functions are a row of their own in the order, as AWS's spot and on-demand are: preemptible, at a third of a sandbox's price, and taken out until you put them in: `superci runners order modal-functions modal`. Modal may preempt a Function; SuperCI then runs its job again by itself further down the order once its run has finished, and `superci status` counts the preemptions of the month.
 
-On Azure, `superci login azure` then `superci runners create azure --region=swedencentral` makes a resource group, an identity that trusts your control plane (no secret), a role for that group alone and a network in your subscription; jobs then run on spot virtual machines there (`provider=azure`, `region=westeurope`), and on on-demand ones (`azure-on-demand`) for `spot=false` or when spot has no room.
+On Azure, `superci login azure` then `superci runners create azure --region=swedencentral` makes a resource group, an identity that trusts your control plane (no secret), a role for that group alone and a network in your subscription; jobs then run on spot virtual machines there (`provider=azure`, or `region=swedencentral` for one region of those named), and on on-demand ones (`azure-on-demand`) for `spot=false` or when spot has no room.
 
 One CI can run jobs in several AWS accounts, Cloudflare accounts or Modal workspaces, each its own runner with its own limits and spend: `superci login modal --add`, then `superci runners create modal --account=WORKSPACE`. Workflows do not change: `provider=modal` means every Modal runner, in the order's order.
 
