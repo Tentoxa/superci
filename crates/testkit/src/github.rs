@@ -68,7 +68,8 @@ struct Hub {
 #[derive(Clone, Default)]
 pub struct GitHub { hub: Arc<Mutex<Hub>>, pub asked: Arc<Mutex<Vec<String>>>, pub unanswered: Arc<Mutex<Vec<String>>>, /** gitlab.com, beside it. */ pub gitlab: crate::GitLab,
     /** AWS's stand-in, for what a control plane asks of AWS (but S3, kept here). */ pub aws: Arc<Mutex<Option<crate::Aws>>>,
-    /** What happens as a call is made (`during`): another request's doing meanwhile. */ pub during: Arc<Mutex<Vec<(String, String, Arc<dyn Fn() + Send + Sync>)>>> }
+    /** What happens as a call is made (`during`): another request's doing meanwhile. */ pub during: Arc<Mutex<Vec<(String, String, Arc<dyn Fn() + Send + Sync>)>>>,
+    /** Azure, beside it. */ pub azure: crate::Azure }
 
 fn fixture(name: &str) -> Value {
     serde_json::from_str(match name {
@@ -564,6 +565,7 @@ impl Http for GitHub {
         // Another control plane served on this computer (one moved to): asked as it is, as a deployed one would be.
         if r.url.starts_with("http://127.0.0.1:") { return Ok(local(&r)) }
         self.asked.lock().unwrap().push(format!("{} {}", r.method, r.url));
+        if let Some(answer) = self.azure.answer(&r) { return Ok(answer) }
         let failed = self.hub.lock().unwrap().failing.iter().find(|(m, part, ..)| *m == r.method && r.url.contains(part.as_str())).map(|(_, _, s, a)| (*s, a.clone()));
         if let Some((status, answer)) = failed { return Ok(Response::new(status, "application/json", answer)) }
         let exact = url::Url::parse(&r.url).ok().and_then(|u| self.hub.lock().unwrap().exact.iter().find(|(m, p, ..)| *m == r.method && u.path() == p).map(|(_, _, s, b)| (*s, b.clone())));

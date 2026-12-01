@@ -3,6 +3,8 @@
 //! more; AWS's SSM, where the dashboard keeps the control plane's settings, `Aws`), and a runner (`Runner`) that does
 //! what GitHub's runner does on a machine, by the same calls. So the CLI and the dashboard are tested as they run,
 //! against the control plane as it runs, offline.
+pub mod azure;
+pub use azure::Azure;
 pub mod github;
 pub use github::GitHub;
 pub mod gitlab;
